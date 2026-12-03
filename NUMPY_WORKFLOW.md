@@ -44,11 +44,19 @@ python -B numpy_main.py --candidate numpy_catboost_five_depth6 --budget 500 \
   --scopes five --output-dir tmp/_project/numpy-catboost-500
 
 # incremental stages: train, test, report
+python -B numpy_main.py --stage train --output-dir tmp/_project/numpy-cli --resume
 python -B numpy_main.py --stage test --output-dir tmp/_project/numpy-cli
 # a sampled batch is kept separately from the full batch
 python -B numpy_main.py --stage test --output-dir tmp/_project/numpy-cli --test-count 512 --seed 7
 python -B numpy_main.py --stage report --output-dir tmp/_project/numpy-cli --sample-count 10
 ```
+
+Pass `--resume` to continue an interrupted run (completed candidates are
+verified and reused; incomplete candidate directories without a validation
+report are cleaned and retrained; matching finished manifests and test batches
+are verified and reused). Without `--resume`, an existing `--output-dir` or
+test batch is rejected. `--threads` controls BLAS / `threadpoolctl` limits
+rather than Python-level parallelism inside the pure-NumPy tree loops.
 
 The default output is `OUTPUT/numpy-workflow/cli`. The two CatBoost comparison
 notebooks write to `OUTPUT/numpy-workflow/catboost-handwritten` and
@@ -97,10 +105,12 @@ Both language pairs use the same NumPy run directory by default. Training select
 
 ### CatBoost parity notebooks
 
-- [numpy_catboost_handwritten.ipynb](numpy_catboost_handwritten.ipynb) — five-region CatBoost written in NumPy, depth 6, 500 trees, seed 42.
-- [numpy_catboost_library.ipynb](numpy_catboost_library.ipynb) — the same configuration trained with CatBoost 1.2.10, plus the exported-JSON inference check.
+| Language | Hand-written NumPy | Library reference |
+| --- | --- | --- |
+| English | [Hand-written CatBoost](numpy_catboost_handwritten.ipynb) | [Library CatBoost + JSON check](numpy_catboost_library.ipynb) |
+| 简体中文 | [手写版 CatBoost](numpy_catboost_handwritten.zh-CN.ipynb) | [第三方库版 CatBoost 与 JSON 校验](numpy_catboost_library.zh-CN.ipynb) |
 
-Both notebooks score the full 3,818-origin test set in separate run directories.
+Both notebooks train the same five-region, depth-6, 500-tree, seed-42 configuration and score the full 3,818-origin test set in separate run directories.
 The library notebook checks CatBoost's native inference against NumPy inference
 from the same exported JSON. Its export includes a manifest with the matrix
 hash, training settings and model hash. The handwritten notebook compares the

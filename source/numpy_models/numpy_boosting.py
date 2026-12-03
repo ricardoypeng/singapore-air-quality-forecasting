@@ -46,7 +46,10 @@ class NumpyBoostingForecast(ForecastModel):
 
     def __init__(self, seed=42, threads=4, depth=3, min_leaf=30,
                  bin_count=32, feature_count=16, l2=10.0, learning_rate=0.12):
-        if (depth < 1 or min_leaf < 1 or not 2 <= bin_count <= 256 or feature_count < 1
+        if (type(depth) is not int or depth < 1
+                or type(min_leaf) is not int or min_leaf < 1
+                or type(bin_count) is not int or not 2 <= bin_count <= 256
+                or type(feature_count) is not int or feature_count < 1
                 or not np.isfinite(l2) or l2 <= 0 or not 0 < learning_rate <= 1):
             raise ValueError("Invalid tree or boosting parameters")
         self.seed = seed

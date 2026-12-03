@@ -1,10 +1,19 @@
 """Regression checks for the numeric symmetric-tree reproduction."""
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+
+try:
+    import catboost
+    from catboost import CatBoostRegressor
+except ImportError:  # Standalone NumPy environments omit catboost.
+    catboost = None
+    CatBoostRegressor = None
 
 from source.numpy_models.numpy_catboost import (
     NumpyCatBoostForecast, _TrainingRandom, _parallel_uniform, greedy_log_sum_borders,
@@ -63,3 +72,34 @@ class NumpyCatBoostTests(unittest.TestCase):
         expected = np.array([0, 2, 4, 6, 0])[:, None] + np.arange(6)
         np.testing.assert_array_equal(model.predict(x, 1), expected)
         np.testing.assert_array_equal(model.predict(x), expected + 14)
+
+        fixture["oblivious_trees"][0]["splits"][0]["border"] = float("nan")
+        with patch("pathlib.Path.read_text", return_value=json.dumps(fixture)):
+            with self.assertRaisesRegex(ValueError, "finite split borders"):
+                NumpyCatBoostForecast.from_catboost_json("export.json")
+
+    @unittest.skipIf(catboost is None or getattr(catboost, "__version__", None) != "1.2.10",
+                     "Requires CatBoost 1.2.10 for library parity check")
+    def test_handwritten_and_json_inference_match_catboost_1_2_10(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(48, 4)).astype(np.float32)
+        weights = np.linspace(0.5, 2.0, 6)
+        y = (2.0 * x[:, :1] - x[:, 1:2] + 0.5 * x[:, 2:3] ** 2) * weights + rng.normal(scale=0.1, size=(48, 6))
+        params = dict(depth=3, learning_rate=0.1, l2_leaf_reg=10.0,
+                      bagging_temperature=1.0, random_strength=1.0)
+        handwritten = NumpyCatBoostForecast(seed=42, threads=1, **params).fit(x, y, 5)
+        library = CatBoostRegressor(
+            iterations=5, loss_function="MultiRMSE", eval_metric="MultiRMSE",
+            boosting_type="Plain", grow_policy="SymmetricTree", bootstrap_type="Bayesian",
+            has_time=False, use_best_model=False, task_type="CPU",
+            allow_writing_files=False, thread_count=1, random_seed=42, verbose=False,
+            **params,
+        )
+        library.fit(x, y)
+        lib_pred = library.predict(x)
+        np.testing.assert_allclose(handwritten.predict(x), lib_pred, rtol=1e-9, atol=1e-9)
+        with tempfile.TemporaryDirectory() as folder:
+            export = Path(folder) / "catboost.json"
+            library.save_model(str(export), format="json")
+            imported = NumpyCatBoostForecast.from_catboost_json(export, n_features=4)
+            np.testing.assert_allclose(imported.predict(x), lib_pred, rtol=1e-12, atol=1e-12)

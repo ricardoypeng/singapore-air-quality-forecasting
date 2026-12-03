@@ -11,6 +11,7 @@ import numpy as np
 
 from source import experiment_paths, numpy_paths, numpy_workflow
 from source.forecasting import score_forecast
+from source.notebook_utils import origin_rows
 from source.numpy_workflow import (
     Cohort, discover_configs, file_sha256, load_checkpoint, load_manifest, sample_test, select_configs,
 )
@@ -28,6 +29,144 @@ class NumpyWorkflowTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
             train.assert_not_called()
             self.assertFalse(output.exists())
+
+    def test_cli_dry_run_unknown_model_and_stage_argument_validation(self):
+        with patch.object(sys, "argv", ["numpy_main.py", "--dry-run", "--models", "bogus"]), \
+             self.assertRaises(SystemExit) as error:
+            numpy_workflow.main()
+        self.assertEqual(error.exception.code, 2)
+
+        for stage in ("test", "report"):
+            with self.subTest(stage=stage), \
+                 patch.object(sys, "argv", ["numpy_main.py", "--stage", stage, "--models", "numpy_ridge"]), \
+                 self.assertRaises(SystemExit) as error:
+                numpy_workflow.main()
+            self.assertEqual(error.exception.code, 2)
+
+        for stage in ("train", "report"):
+            with self.subTest(test_count_stage=stage), \
+                 patch.object(sys, "argv", ["numpy_main.py", "--stage", stage, "--test-count", "10"]), \
+                 self.assertRaises(SystemExit) as error:
+                numpy_workflow.main()
+            self.assertEqual(error.exception.code, 2)
+
+        with patch.object(sys, "argv", ["numpy_main.py", "--stage", "report", "--resume"]), \
+             self.assertRaises(SystemExit) as error:
+            numpy_workflow.main()
+        self.assertEqual(error.exception.code, 2)
+
+        with patch.object(sys, "argv", ["numpy_main.py", "--stage", "train", "--scopes", "east", "east"]), \
+             patch.object(numpy_workflow, "train_numpy") as train:
+            numpy_workflow.main()
+        self.assertEqual(train.call_args.kwargs["scopes"], ("east",))
+
+    def test_train_numpy_resumes_interrupted_and_completed_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run_dir = Path(folder) / "run"
+            rng = np.random.default_rng(42)
+            base_train = rng.normal(size=(24, 282)).astype(np.float32)
+            base_valid = rng.normal(size=(8, 282)).astype(np.float32)
+            train = Cohort(
+                base_train,
+                np.arange("2024-01-01T00", "2024-01-02T00", dtype="datetime64[h]"),
+                rng.normal(size=(24, 6)),
+                base_train[:, numpy_workflow.CURRENT_COLUMN],
+                np.ones(24, dtype=bool),
+            )
+            valid = Cohort(
+                base_valid,
+                np.arange("2024-02-01T00", "2024-02-01T08", dtype="datetime64[h]"),
+                rng.normal(size=(8, 6)),
+                base_valid[:, numpy_workflow.CURRENT_COLUMN],
+                np.ones(8, dtype=bool),
+            )
+            real_train = numpy_workflow.train_candidate
+            calls = []
+
+            def fail_on_second(config, tr, va, threads):
+                calls.append(config["complexity"])
+                if len(calls) == 2:
+                    raise InterruptedError("Interrupted mid-training")
+                return real_train(config, tr, va, threads)
+
+            with patch.object(numpy_workflow, "load_cohort", side_effect=lambda _, split: train if split == "train" else valid), \
+                 patch.object(numpy_workflow, "file_sha256", return_value="matrix"), \
+                 patch.object(numpy_workflow, "implementation_hashes", return_value={"code": "v1"}):
+                with patch.object(numpy_workflow, "train_candidate", side_effect=fail_on_second), \
+                     self.assertRaises(InterruptedError):
+                    numpy_workflow.train_numpy("matrix.npz", run_dir, seed=42, threads=1,
+                                               models=["numpy_ridge"], scopes=("east",))
+                self.assertFalse((run_dir / "manifest.json").exists())
+                # Leave a partial directory without validation_report.json for the second candidate.
+                (run_dir / "numpy_ridge_east_regularized").mkdir(exist_ok=True)
+                (run_dir / "numpy_ridge_east_regularized" / "partial.tmp").write_text("x", encoding="utf-8")
+
+                with self.assertRaises(FileExistsError):
+                    numpy_workflow.train_numpy("matrix.npz", run_dir, seed=42, threads=1,
+                                               models=["numpy_ridge"], scopes=("east",))
+
+                # Resuming must reject changed matrix hash, code hash, or threads before manifest exists.
+                with patch.object(numpy_workflow, "file_sha256", return_value="other-matrix"), \
+                     self.assertRaisesRegex(ValueError, "does not match"):
+                    numpy_workflow.train_numpy("matrix.npz", run_dir, seed=42, threads=1,
+                                               models=["numpy_ridge"], scopes=("east",), resume=True)
+                with patch.object(numpy_workflow, "implementation_hashes", return_value={"code": "v2"}), \
+                     self.assertRaisesRegex(ValueError, "does not match"):
+                    numpy_workflow.train_numpy("matrix.npz", run_dir, seed=42, threads=1,
+                                               models=["numpy_ridge"], scopes=("east",), resume=True)
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    numpy_workflow.train_numpy("matrix.npz", run_dir, seed=42, threads=2,
+                                               models=["numpy_ridge"], scopes=("east",), resume=True)
+
+                resumed_calls = []
+
+                def track_resume(config, tr, va, threads):
+                    resumed_calls.append(config["complexity"])
+                    return real_train(config, tr, va, threads)
+
+                with patch.object(numpy_workflow, "train_candidate", side_effect=track_resume):
+                    entries = numpy_workflow.train_numpy(
+                        "matrix.npz", run_dir, seed=42, threads=1,
+                        models=["numpy_ridge"], scopes=("east",), resume=True,
+                    )
+                self.assertEqual(resumed_calls, ["regularized"])
+                self.assertTrue((run_dir / "manifest.json").is_file())
+                self.assertEqual(set(entries), {"numpy_ridge_east_standard", "numpy_ridge_east_regularized"})
+
+                with patch.object(numpy_workflow, "train_candidate", side_effect=AssertionError("Should reuse")):
+                    reused = numpy_workflow.train_numpy(
+                        "matrix.npz", run_dir, seed=42, threads=1,
+                        models=["numpy_ridge"], scopes=("east",), resume=True,
+                    )
+                self.assertEqual(reused.keys(), entries.keys())
+
+                # Reusing a completed manifest must also verify test batch resume and report integrity.
+                base_test = rng.normal(size=(6, 282)).astype(np.float32)
+                test = Cohort(
+                    base_test,
+                    np.arange("2024-03-01T00", "2024-03-01T06", dtype="datetime64[h]"),
+                    rng.normal(size=(6, 6)),
+                    base_test[:, numpy_workflow.CURRENT_COLUMN],
+                    np.ones(6, dtype=bool),
+                )
+                with patch.object(numpy_workflow, "load_cohort", return_value=test):
+                    _, first_preds, first_metrics = numpy_workflow.test_numpy("matrix.npz", run_dir, seed=42)
+                    with self.assertRaises(FileExistsError):
+                        numpy_workflow.test_numpy("matrix.npz", run_dir, seed=42)
+                    with patch.object(numpy_workflow, "_predict", side_effect=AssertionError("Should reuse batch")):
+                        _, resumed_preds, resumed_metrics = numpy_workflow.test_numpy(
+                            "matrix.npz", run_dir, seed=42, resume=True,
+                        )
+                    self.assertEqual(resumed_metrics.keys(), first_metrics.keys())
+                    for name in first_preds:
+                        np.testing.assert_array_equal(resumed_preds[name], first_preds[name])
+
+                (run_dir / "numpy_ridge_east_standard" / "validation_report.json").unlink()
+                with self.assertRaisesRegex(FileNotFoundError, "Missing validation report"):
+                    numpy_workflow.train_numpy(
+                        "matrix.npz", run_dir, seed=42, threads=1,
+                        models=["numpy_ridge"], scopes=("east",), resume=True,
+                    )
 
     def test_default_suite_is_ridge_and_boosting(self):
         configs = discover_configs(42)
@@ -59,6 +198,83 @@ class NumpyWorkflowTests(unittest.TestCase):
         sampled = sample_test(cohort, 42, 3)
         self.assertEqual(len(sampled.origins), 3)
         self.assertTrue(np.all(np.diff(sampled.origins) > 0))
+
+    def test_origin_rows_validates_whole_hours_and_order(self):
+        available = np.array(["2024-06-11T18", "2024-06-11T19", "2024-06-11T20"], dtype="datetime64[h]")
+        np.testing.assert_array_equal(
+            origin_rows(available, ["2024-06-11T20", "2024-06-11T18"]), [0, 2]
+        )
+        np.testing.assert_array_equal(
+            origin_rows(available, ["2024-06-11T20", "2024-06-11T18"], preserve_order=True), [2, 0]
+        )
+        with self.assertRaisesRegex(ValueError, "whole-hour"):
+            origin_rows(available, ["2024-06-11T18:30"])
+        with self.assertRaisesRegex(ValueError, "whole-hour"):
+            origin_rows(available, ["2024-06-11T18:00:00.500"])
+        with self.assertRaisesRegex(ValueError, "unique"):
+            origin_rows(available, ["2024-06-11T18", "2024-06-11T18"])
+        with self.assertRaisesRegex(ValueError, "outside"):
+            origin_rows(available, ["2024-06-11T21"])
+
+    def test_write_csv_cleans_pending_file_on_error(self):
+        def failing_rows():
+            yield {"a": 1}
+            raise RuntimeError("boom")
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.csv"
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                numpy_workflow._write_csv(target, ["a"], failing_rows())
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_save_json_cleans_pending_file_on_error(self):
+        from source import workflow
+
+        for saver in (numpy_workflow.save_json, workflow.save_json):
+            with self.subTest(saver=saver.__module__), tempfile.TemporaryDirectory() as folder:
+                target = Path(folder) / "out.json"
+                with patch.object(Path, "replace", side_effect=OSError("disk full")), \
+                     self.assertRaisesRegex(OSError, "disk full"):
+                    saver(target, {"a": 1})
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_implementation_hashes_exclude_cli_paths_and_unused_models(self):
+        from source import comparison, workflow
+
+        ridge_configs = select_configs(42, scopes=("east",), models=["numpy_ridge"])
+        numpy_hashes = numpy_workflow.implementation_hashes(ridge_configs)
+        self.assertIn("source/numpy_models/numpy_ridge.py", numpy_hashes)
+        self.assertIn("source/numpy_models/base.py", numpy_hashes)
+        self.assertIn("source/forecasting.py", numpy_hashes)
+        self.assertNotIn("source/numpy_models/numpy_catboost.py", numpy_hashes)
+        self.assertNotIn("source/numpy_workflow.py", numpy_hashes)
+        self.assertNotIn("source/numpy_paths.py", numpy_hashes)
+        self.assertNotIn("source/notebook_utils.py", numpy_hashes)
+
+        comp_configs = comparison.comparison_configs(42)
+        comp_hashes = comparison.implementation_hashes(comp_configs)
+        self.assertIn("source/models/base.py", comp_hashes)
+        self.assertIn("source/models/_fixed.py", comp_hashes)
+        self.assertNotIn("source/comparison.py", comp_hashes)
+        self.assertNotIn("source/workflow.py", comp_hashes)
+        self.assertNotIn("source/data.py", comp_hashes)
+        self.assertNotIn("source/notebook_utils.py", comp_hashes)
+
+        blend_only = {k: v for k, v in comp_configs.items() if v["algorithm"] == "blend"}
+        blend_hashes = comparison.implementation_hashes(blend_only)
+        for expected in (
+            "source/models/blended_forecast.py",
+            "source/models/analog_models.py",
+            "source/models/catboost_variants.py",
+            "source/models/catboost_forecast.py",
+        ):
+            self.assertIn(expected, blend_hashes)
+        self.assertNotIn("source/models/histogram_boosting.py", blend_hashes)
+
+        wf_config = next(iter(workflow.discover_configs(42).values()))
+        wf_hashes = workflow.source_identity(wf_config)
+        self.assertNotIn("source/workflow.py", wf_hashes)
+        self.assertNotIn("source/notebook_utils.py", wf_hashes)
 
     def test_manifest_loader_rejects_changed_matrix_seed_or_code(self):
         with tempfile.TemporaryDirectory() as folder:

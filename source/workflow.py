@@ -61,8 +61,12 @@ def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f'.{os.getpid()}.pending')
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    temporary.replace(path)
+    try:
+        temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def new_model(config, threads):
@@ -80,9 +84,9 @@ def forecast(model, x, budget=None):
 def source_identity(config):
     cls = discover_models()[config['algorithm']]
     paths = [Path(inspect.getfile(cls)), *[ROOT / name for name in
-        ('source/models/base.py', 'source/models/__init__.py', 'source/workflow.py',
-         'source/features.py', 'source/forecasting.py', 'source/data.py', 'source/east_weather_data.py')]]
-    return {str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else p.name:
+        ('source/models/base.py', 'source/features.py', 'source/forecasting.py',
+         'source/data.py', 'source/east_weather_data.py')]]
+    return {p.relative_to(ROOT).as_posix() if p.is_relative_to(ROOT) else p.name:
             hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
@@ -104,15 +108,35 @@ def freeze_run(args, configs, hashes):
         save_json(path, manifest)
 
 
-def read_validation_report(path, name, config, hashes):
+def _verify_saved_predictions(path, expected_mse, score, label, *, part=None):
+    if not path.is_file():
+        raise FileNotFoundError(f'Missing {label} predictions: {path}')
+    with np.load(path) as saved:
+        if part is not None:
+            for key, expected in (
+                ('origins', part.origins),
+                ('actual', part.target),
+                ('current', part.history[:, -1, 0]),
+            ):
+                if not np.array_equal(saved[key], expected):
+                    raise ValueError(f'{label} saved {key} do not match the current dataset')
+        metrics = score(saved['actual'], saved['predicted'], saved['current'])
+    if not np.isclose(metrics['mse'], expected_mse, rtol=1e-12, atol=1e-12):
+        raise ValueError(f'{label} report does not match saved predictions')
+
+
+def read_validation_report(path, name, config, hashes, score=score_forecast, *, part=None):
     report = json.loads(path.read_text())
-    if report['name'] != name or report['config'] != config or report['source_sha256'] != hashes:
+    if (report['name'] != name or report['config'] != config
+            or report['source_sha256'] != hashes or report.get('test_used') is not False):
         raise ValueError('Validation reports do not match the frozen candidate set or inputs')
     budget = report['selected_budget']
     if report['fingerprint'] != fingerprint(config, hashes, budget):
         raise ValueError('Validation implementation fingerprint changed')
-    if not (path.parent / 'validation_predictions.npz').is_file():
-        raise FileNotFoundError(f'Missing validation predictions for {name}')
+    _verify_saved_predictions(
+        path.parent / 'validation_predictions.npz', report['validation']['mse'], score, f'validation ({name})',
+        part=part,
+    )
     if not (path.parent / 'checkpoints' / f'checkpoint_{budget:03d}.joblib').is_file():
         raise FileNotFoundError(f'Missing validation checkpoint for {name}')
     return report
@@ -236,8 +260,10 @@ def test_stage(args, parts, spatial, config, hashes, score=score_forecast, confi
                 or report['selected_by_validation'] != lock['selected_by_validation']
                 or report['selection_frozen_before_test'] is not True):
             raise ValueError(f'Test report does not match the frozen run: {args.config}')
-        if not (folder / 'test_predictions.npz').is_file():
-            raise FileNotFoundError(f'Missing test predictions for {args.config}')
+        _verify_saved_predictions(
+            folder / 'test_predictions.npz', report['test']['mse'], score, f'test ({args.config})',
+            part=parts['test'],
+        )
         print(f'{args.config} TEST already complete', flush=True)
         return
     payload = joblib.load(folder / 'checkpoints' / f'checkpoint_{selected:03d}.joblib')
@@ -327,18 +353,22 @@ def main():
         print('Recovered the validation lock from completed reports.', flush=True)
     requested = args.config
     with threadpool_limits(limits=args.threads):
-        if args.stage in ('all', 'validation') and (not recovered or requested):
-            for name, c in configs.items():
-                if requested and name != requested:
-                    continue
-                report_path = args.output_dir / name / 'validation_report.json'
-                if not requested and report_path.is_file():
-                    read_validation_report(report_path, name, c, hashes)
-                    print(f'{name} VALIDATION already complete', flush=True)
-                    continue
-                args.config = name
-                validation_stage(args, parts, spatial, audit, c, hashes, configs=configs)
-            args.config = requested
+        if args.stage in ('all', 'validation'):
+            if recovered:
+                if requested:
+                    print(f'{requested} VALIDATION already complete', flush=True)
+            else:
+                for name, c in configs.items():
+                    if requested and name != requested:
+                        continue
+                    report_path = args.output_dir / name / 'validation_report.json'
+                    if not requested and report_path.is_file():
+                        read_validation_report(report_path, name, c, hashes, part=parts['validation'])
+                        print(f'{name} VALIDATION already complete', flush=True)
+                        continue
+                    args.config = name
+                    validation_stage(args, parts, spatial, audit, c, hashes, configs=configs)
+                args.config = requested
         if args.stage in ('all', 'test'):
             for name, c in configs.items():
                 if requested and name != requested:

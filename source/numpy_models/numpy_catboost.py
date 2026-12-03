@@ -291,7 +291,7 @@ class NumpyCatBoostForecast(ForecastModel):
                 rng.advance(len(candidates))
                 split_seed = rng.uint64()
                 perturbations = _threshold_noise(split_seed, border_counts) if noise else None
-                best_score = -np.inf
+                best_score, best = -np.inf, None
                 for i, (feature, count) in enumerate(candidates):
                     scores = split_scores(binned[feature], count, leaf, 1 << level,
                                           weights, weighted_errors, self.l2)
@@ -299,6 +299,8 @@ class NumpyCatBoostForecast(ForecastModel):
                     final = scores[border] + noise * rng.normal()
                     if final > best_score:
                         best_score, best = final, (feature, border)
+                if best is None:
+                    break
                 feature, border = best
                 leaf |= (binned[feature] > border).astype(np.intp) << level
                 splits.append(best)
@@ -351,7 +353,10 @@ class NumpyCatBoostForecast(ForecastModel):
             for split in tree["splits"] or []:
                 if split["split_type"] != "FloatFeature":
                     raise ValueError("Only numeric splits are supported")
-                splits.append((columns[split["float_feature_index"]], float(split["border"])))
+                border = float(split["border"])
+                if not math.isfinite(border):
+                    raise ValueError("Expected finite split borders")
+                splits.append((columns[split["float_feature_index"]], border))
             leaves = np.asarray(tree["leaf_values"], dtype=np.float64)
             if leaves.size != 6 * (1 << len(splits)) or not np.isfinite(leaves).all():
                 raise ValueError("Expected six outputs per leaf")

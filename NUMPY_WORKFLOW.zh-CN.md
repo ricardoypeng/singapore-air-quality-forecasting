@@ -39,11 +39,14 @@ python -B numpy_main.py --candidate numpy_catboost_five_depth6 --budget 500 \
   --scopes five --output-dir tmp/_project/numpy-catboost-500
 
 # 分阶段运行：train、test、report
+python -B numpy_main.py --stage train --output-dir tmp/_project/numpy-cli --resume
 python -B numpy_main.py --stage test --output-dir tmp/_project/numpy-cli
 # 抽样测试批次会与完整测试批次分开保存
 python -B numpy_main.py --stage test --output-dir tmp/_project/numpy-cli --test-count 512 --seed 7
 python -B numpy_main.py --stage report --output-dir tmp/_project/numpy-cli --sample-count 10
 ```
+
+若运行中途中断，可带 `--resume` 重跑同一 `--output-dir`（已完成的候选经校验后直接复用，缺少 `validation_report.json` 的残缺候选目录会自动清理并重训；配置与哈希完全一致的已完成 manifest 和测试批次也会经校验后复用）。不带 `--resume` 时会拒绝写入已存在的运行目录或测试批次。`--threads` 用于控制 BLAS / `threadpoolctl` 线程上限，纯 NumPy 树循环本身为单线程执行。
 
 默认输出目录为 `OUTPUT/numpy-workflow/cli`。两份 CatBoost 对照 Notebook 分别写入 `OUTPUT/numpy-workflow/catboost-handwritten` 和 `OUTPUT/numpy-workflow/catboost-library`，均与原有的 `checkpoints-v2` 运行目录相互独立。`OUTPUT` 沿用共享的 `source/experiment_paths.py` 矩阵位置。
 
@@ -71,10 +74,12 @@ NumPy 工作流在验证集上选择预算，而不是采用原工作流的按�
 
 ### CatBoost 专项对照
 
-- [numpy_catboost_handwritten.ipynb](numpy_catboost_handwritten.ipynb) — 用 NumPy 手写的五区 CatBoost，depth 6，500 棵树，seed 42。
-- [numpy_catboost_library.ipynb](numpy_catboost_library.ipynb) — 使用 CatBoost 1.2.10 训练的相同配置，并包含导出 JSON 推理一致性校验。
+| 语言 | NumPy 手写版 | 第三方库参考版 |
+| --- | --- | --- |
+| 简体中文 | [手写版 CatBoost](numpy_catboost_handwritten.zh-CN.ipynb) | [第三方库版 CatBoost 与 JSON 校验](numpy_catboost_library.zh-CN.ipynb) |
+| English | [Hand-written CatBoost](numpy_catboost_handwritten.ipynb) | [Library CatBoost + JSON check](numpy_catboost_library.ipynb) |
 
-两份 Notebook 都会在各自的运行目录中对完整的 3,818 个测试起点进行评分。第三方库 Notebook 会对照 CatBoost 原生推理与基于同一导出 JSON 的 NumPy 推理结果，并在导出时生成包含矩阵哈希、训练配置和模型哈希的 manifest。手写版 Notebook 仅在参考导出通过上述校验时，才会对比两个独立训练的模型。如果已有旧版导出缺少 manifest，重新运行第三方库 Notebook 即可生成。
+两份 Notebook 均采用相同的五区、depth 6、500 棵树、seed 42 配置，并在各自的运行目录中对完整的 3,818 个测试起点进行评分。第三方库 Notebook 会对照 CatBoost 原生推理与基于同一导出 JSON 的 NumPy 推理结果，并在导出时生成包含矩阵哈希、训练配置和模型哈希的 manifest。手写版 Notebook 仅在参考导出通过上述校验时，才会对比两个独立训练的模型。如果已有旧版导出缺少 manifest，重新运行第三方库 Notebook 即可生成。
 
 ## 独立性保证
 

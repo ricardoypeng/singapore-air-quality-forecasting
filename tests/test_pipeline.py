@@ -129,10 +129,16 @@ class PipelineTests(unittest.TestCase):
                 raise InterruptedError('Interrupted before selection lock')
             save_json(path, value)
 
-        for stage in ('validation', 'test', 'all'):
-            with self.subTest(stage=stage):
-                output = self.root / f'interrupted-{stage}'
-                argv = self.cli_args(output) + ['--stage', stage]
+        for stage, extra in (
+            ('validation', []),
+            ('validation', ['--config', next(iter(self.configs))]),
+            ('test', []),
+            ('all', []),
+        ):
+            with self.subTest(stage=stage, extra=extra):
+                label = f'interrupted-{stage}' + ('-config' if extra else '')
+                output = self.root / label
+                argv = self.cli_args(output) + ['--stage', stage] + extra
                 with patch('source.workflow.save_json', side_effect=interrupt_before_lock):
                     with self.assertRaises(InterruptedError):
                         self.run_cli(self.cli_args(output) + ['--stage', 'validation'])
