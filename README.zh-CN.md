@@ -82,3 +82,7 @@ python -B -m unittest discover -s tests -v
 自动生成整体MSE、逐时距测试MSE、训练曲线、CV预算曲线和共同样例五类图。运行后，表与抽样数据生成在运行目录的exports子目录，图在figures子目录，checkpoint在各候选子目录。[结果导出器](source/reporting.py)可单独重跑，不构造模型、不调用fit或predict。
 
 需要分阶段运行时，先对本次全部选中候选执行 `--stage validation --config <候选名>`，再执行 `--stage test`，各次使用一致运行选项。批量运行中断后，可沿用同一运行选项重跑该阶段，省略 `--config`。程序会核对已完成的候选，再继续处理剩余候选。全部候选完成验证后才开始测试。`--stage report` 读取保存结果并导出报表。代码、候选集合或运行设置变化后使用新输出目录。
+
+## 独立的 NumPy workflow
+
+先运行[手写模型训练 Notebook](numpy_model_training.zh-CN.ipynb) 保存 checkpoint，再运行[手写模型测试对照 Notebook](numpy_model_test_comparison.zh-CN.ipynb)，用同一批测试样本生成误差表和对照图。中英文 Notebook、命令行和 CatBoost 专项对照见 [NumPy 工作流说明](NUMPY_WORKFLOW.zh-CN.md)。
