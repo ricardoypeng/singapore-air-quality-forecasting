@@ -7,10 +7,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import numpy as np
 import source.models as package
 from source.models import discover_models
-from source.workflow import (ROOT, discover_configs, freeze_run, validation_stage, test_stage)
+from source.workflow import (ROOT, discover_configs, freeze_run, main, save_json, validation_stage, test_stage)
 from source.reporting import generate_report
 
 PLUGIN = '''from source.models.base import ForecastModel
@@ -97,27 +98,87 @@ class PipelineTests(unittest.TestCase):
         for name in ['mse_comparison.png', 'per_horizon.png', 'learning_curves.png', 'cv_budgets.png', 'common_samples.png']:
             self.assertGreater((self.args.output_dir / 'figures' / name).stat().st_size, 1000)
 
-    def test_cli_discovers_and_runs_the_complete_third_model_pipeline(self):
-        from unittest.mock import patch
-        from source.workflow import main
-        output = self.root / 'cli-run'
+    def cli_args(self, output):
         project = self.root / 'project'
         prepared = project / 'tmp/_project/prepared-data/weather_2024'
-        prepared.mkdir(parents=True)
+        prepared.mkdir(parents=True, exist_ok=True)
         # CLI hashes these inputs; the patched loader supplies synthetic windows.
         # Keep the test independent of any locally prepared real observations.
         for split in self.parts:
             for suffix in ('.pkl', '_windows_24h.npz'):
                 (prepared / f'{split}{suffix}').write_bytes(f'{split}{suffix}'.encode())
-        argv = ['main.py', '--models', 'probe', '--project-dir', str(project), '--output-dir', str(output),
+        return ['main.py', '--models', 'probe', '--project-dir', str(project), '--output-dir', str(output),
                 '--folds', '2', '--threads', '1', '--checkpoint-every', '2']
+
+    def run_cli(self, argv):
         with patch.object(sys, 'argv', argv), \
              patch('source.east_weather_data.load_windows', return_value=self.parts), \
              patch('source.workflow.spatial_histories', return_value=(self.spatial, {})):
             main()
+
+    def test_cli_discovers_and_runs_the_complete_third_model_pipeline(self):
+        output = self.root / 'cli-run'
+        self.run_cli(self.cli_args(output))
         self.assertTrue((output / 'locked_selection.json').is_file())
         self.assertTrue((output / 'exports/samples.json').is_file())
         self.assertTrue((output / 'figures/common_samples.png').is_file())
+
+    def test_cli_recovers_lock_after_final_validation_report(self):
+        def interrupt_before_lock(path, value):
+            if Path(path).name == 'locked_selection.json':
+                raise InterruptedError('Interrupted before selection lock')
+            save_json(path, value)
+
+        for stage, extra in (
+            ('validation', []),
+            ('validation', ['--config', next(iter(self.configs))]),
+            ('test', []),
+            ('all', []),
+        ):
+            with self.subTest(stage=stage, extra=extra):
+                label = f'interrupted-{stage}' + ('-config' if extra else '')
+                output = self.root / label
+                argv = self.cli_args(output) + ['--stage', stage] + extra
+                with patch('source.workflow.save_json', side_effect=interrupt_before_lock):
+                    with self.assertRaises(InterruptedError):
+                        self.run_cli(self.cli_args(output) + ['--stage', 'validation'])
+                self.assertFalse((output / 'locked_selection.json').exists())
+                reports = {name: (output / name / 'validation_report.json').read_bytes()
+                           for name in self.configs}
+                with patch('source.workflow.new_model', side_effect=AssertionError('Unexpected refit')):
+                    self.run_cli(argv)
+                selection = json.loads((output / 'locked_selection.json').read_text())
+                self.assertEqual(selection['candidates'].keys(), reports.keys())
+                for name, report in reports.items():
+                    self.assertEqual((output / name / 'validation_report.json').read_bytes(), report)
+                    self.assertEqual((output / name / 'test_report.json').is_file(), stage != 'validation')
+
+    def test_cli_resumes_partial_validation_and_test(self):
+        output = self.root / 'partial-run'
+        argv = self.cli_args(output)
+        first, second = self.configs
+        self.run_cli(argv + ['--stage', 'validation', '--config', first])
+        validation = output / first / 'validation_report.json'
+        original_validation = validation.read_bytes()
+        self.assertFalse((output / second / 'validation_report.json').exists())
+
+        self.run_cli(argv + ['--stage', 'validation'])
+        self.assertTrue((output / second / 'validation_report.json').is_file())
+        self.assertEqual(validation.read_bytes(), original_validation)
+        self.run_cli(argv + ['--stage', 'test', '--config', first])
+        test = output / first / 'test_report.json'
+        original_test = test.read_bytes()
+        self.assertFalse((output / second / 'test_report.json').exists())
+
+        self.run_cli(argv)  # Resume the missing test and export the finished run.
+        self.assertEqual(validation.read_bytes(), original_validation)
+        self.assertEqual(test.read_bytes(), original_test)
+        self.assertTrue((output / second / 'test_report.json').is_file())
+        self.assertTrue((output / 'exports' / 'samples.json').is_file())
+
+        for stage in ('validation', 'test'):
+            with self.subTest(stage=stage), self.assertRaises(FileExistsError):
+                self.run_cli(argv + ['--stage', stage, '--config', first])
 
     def test_test_is_blocked_until_all_candidates_finish_validation(self):
         name = next(iter(self.configs)); self.args.config = name

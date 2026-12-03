@@ -1,7 +1,9 @@
 """Train and evaluate discovered forecast models on aligned input profiles."""
 
+import ast
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 from pathlib import Path
 
@@ -11,11 +13,16 @@ from threadpoolctl import threadpool_limits
 
 from .experiment_features import CompactEncoder, compact_values
 from .experiment_schema import BASE_COLUMNS, RECENT_COLUMNS
+from .features import input_schema
 from .forecasting import score_forecast
-from .workflow import discover_configs, forecast, new_model, save_json, source_identity
+from .models import discover_models
+from .notebook_utils import origin_rows
+from .workflow import discover_configs, forecast, new_model, save_json
 
 
 CHECKPOINT_SCHEMA = 2
+EAST_COLUMNS = input_schema("east")["total_columns"]
+CURRENT_COLUMN = BASE_COLUMNS.index("east_lag0")
 
 
 def comparison_configs(seed):
@@ -52,7 +59,7 @@ class Cohort:
 
     def design(self, profile, encoder=None):
         if profile == "east":
-            return self.base[:, :186]
+            return self.base[:, :EAST_COLUMNS]
         if profile == "five":
             return self.base
         if profile == "recent":
@@ -92,7 +99,7 @@ def load_cohort(path, split):
     if (np.isnat(cohort.origins).any() or np.any(np.diff(cohort.origins).astype(int) <= 0)
             or not np.isfinite(cohort.actual).all() or not np.isfinite(cohort.current).all()):
         raise ValueError(f"Invalid label or origin in {split}")
-    np.testing.assert_array_equal(cohort.current, cohort.base[:, 138])
+    np.testing.assert_array_equal(cohort.current, cohort.base[:, CURRENT_COLUMN])
     return cohort
 
 
@@ -167,22 +174,48 @@ def train_candidate(config, designs, valid, threads):
     }
 
 
-def implementation_hashes(configs):
-    """Fingerprint the candidate classes and their shared feature and model code."""
-    hashes = {}
-    by_algorithm = {config["algorithm"]: config for config in configs.values()}
-    for config in by_algorithm.values():
-        hashes.update(source_identity(config))
+def _transitive_model_paths(seed_paths, package_dir):
+    """Follow relative sibling imports within ``package_dir`` from ``seed_paths``."""
+    package_dir = package_dir.resolve()
+    visited = set()
+    pending = [path.resolve() for path in seed_paths]
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if not current.is_file() or not current.is_relative_to(package_dir):
+            continue
+        tree = ast.parse(current.read_text(encoding="utf-8"), filename=str(current))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                candidate = (package_dir / f"{node.module.split('.')[0]}.py").resolve()
+                if candidate.is_file() and candidate.is_relative_to(package_dir) and candidate not in visited:
+                    pending.append(candidate)
+    return sorted(visited)
 
+
+def implementation_hashes(configs):
+    """Fingerprint only the candidate model classes and shared feature/scoring code."""
     source = Path(__file__).resolve().parent
+    available = discover_models()
+    algorithms = sorted({config["algorithm"] for config in configs.values()})
+    seed_paths = [Path(inspect.getfile(available[name])).resolve() for name in algorithms]
+    model_paths = _transitive_model_paths(seed_paths, source / "models")
     modules = [
-        Path(__file__).resolve(),
+        source / "models" / "base.py",
+        source / "models" / "_fixed.py",
+        source / "features.py",
+        source / "forecasting.py",
         source / "experiment_features.py",
         source / "experiment_schema.py",
-        *(source / "models").glob("*.py"),
+        *model_paths,
     ]
-    hashes.update({str(path.relative_to(source.parent)): file_sha256(path) for path in modules})
-    return hashes
+    return {
+        path.relative_to(source.parent).as_posix() if path.is_relative_to(source.parent) else path.name:
+        file_sha256(path)
+        for path in modules
+    }
 
 
 def train_comparison(matrix, run_dir, seed=42, threads=4):
@@ -225,8 +258,8 @@ def train_comparison(matrix, run_dir, seed=42, threads=4):
     return entries
 
 
-def predict_comparison(matrix, run_dir, seed=42, count=512):
-    """Load trusted local checkpoints and predict the same seeded test sample."""
+def predict_comparison(matrix, run_dir, seed=42, count=512, *, origins=None):
+    """Load trusted local checkpoints and predict the same seeded or explicit test sample."""
     run_dir = Path(run_dir)
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest["schema_version"] != CHECKPOINT_SCHEMA:
@@ -237,7 +270,11 @@ def predict_comparison(matrix, run_dir, seed=42, count=512):
     if (manifest["implementation_sha256"] != implementation_hashes(configs)
             or manifest["candidates"].keys() != configs.keys()):
         raise ValueError("Model or feature code changed. Retrain in a fresh RUN_DIR")
-    sample = sample_test(load_cohort(matrix, "test"), seed, count)
+    test = load_cohort(matrix, "test")
+    if origins is not None:
+        sample = test.take(origin_rows(test.origins, origins))
+    else:
+        sample = sample_test(test, seed, count)
     predictions = {}
     metrics = {}
     with threadpool_limits(limits=manifest["threads"]):

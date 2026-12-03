@@ -22,6 +22,8 @@ CLAUDE.md
 
 # Generated artifacts: rebuild from versioned raw observations
 /results/
+/experiment/
+/dependencies/
 *.pkl
 *.npz
 *.joblib
