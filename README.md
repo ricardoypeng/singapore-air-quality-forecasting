@@ -48,10 +48,12 @@ The command-line runner discovers models for its East and five-region inputs and
    save the checkpoints. The notebook chooses each prediction budget on the
    validation split and follows each model's declared final training capacity.
    The original command-line workflow uses chronological CV.
-3. Run the [test comparison notebook](model_test_comparison.ipynb). It loads the
-   checkpoints, draws 512 of the 3,818 reserved test origins without replacement
-   using seed 42, and runs inference on those same origins for every model.
-   Set the sample count to 3,818 to evaluate the entire test split.
+3. Run the [test comparison notebook](model_test_comparison.ipynb). By default it
+   loads the checkpoints and samples 512 test origins using seed 42. Set
+   `SAMPLE_COUNT = 3818` to evaluate the entire test split or list specific
+   Singapore-time origins in `TEST_ORIGINS`. The forecast examples put the 24-hour
+   observed East PM2.5 history next to the six-hour forecasts and actual values.
+   Use `PLOT_ORIGINS` to choose which evaluated origins appear in the figure.
 
 Both notebooks use the same [model contract](source/models/README.md). Use the
 same run directory in both. Give the training notebook a fresh directory if
@@ -82,4 +84,4 @@ python -B -m unittest discover -s tests -v
 
 A full run trains all selected candidates, freezes validation selection, tests every candidate and then exports comparison/per-horizon metrics, long-form validation/test predictions, and ten shared test examples with their observed history, feature vectors, actual targets and all model predictions. Examples use equally spaced chronological origins, never error-based selection. Figures include overall MSE, per-horizon test MSE, learning curves, CV budget curves and the common examples. Tables and samples are generated in the run directory’s exports subdirectory, plots in figures, and checkpoints under each candidate. Reporting can be rerun independently and does not call fit or predict.
 
-For incremental execution, use `--stage validation --config <discovered-candidate>` for each selected candidate with the same run options, followed by `--stage test`. Testing is blocked until every frozen candidate finishes validation. The `--stage report` option only exports existing results. Existing validation/test results are never overwritten; use a fresh output directory after changes to code, candidate set or run settings.
+For incremental execution, use `--stage validation --config <discovered-candidate>` for each selected candidate with the same run options, followed by `--stage test`. To resume an interrupted batch, rerun the same stage without `--config` and with the same run options. The runner checks completed candidates and processes the remaining ones. Testing begins after every frozen candidate finishes validation. The `--stage report` option exports existing results. Use a fresh output directory after changes to code, candidate set or run settings.

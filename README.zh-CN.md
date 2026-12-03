@@ -46,8 +46,10 @@ python -B main.py
    用训练集拟合，在验证集上选预算，按模型声明的最终训练容量保存 checkpoint。
    原命令行流程用按时间划分的交叉验证选预算。
 3. 运行[测试对照 Notebook](model_test_comparison.zh-CN.ipynb)。它加载 checkpoint，
-   用固定 seed 42 从预留的 3,818 个测试起点中无放回抽取 512 个。
-   每个模型都对这组起点运行推理。将抽样数设为 3,818 可评估完整测试集。
+   默认用 seed 42 从预留测试集中抽取 512 个起点。设置 `SAMPLE_COUNT = 3818`
+   可测全量，也可以用 `TEST_ORIGINS` 指定新加坡当地时间的起点。
+   样例图并排显示过去 24 小时的东区 PM2.5 实测历史与未来六小时的真实值和预测值，
+   可用 `PLOT_ORIGINS` 从已评估起点中选择要出图的样本。
 
 两个 Notebook 共用[模型接口](source/models/README.md)，运行目录要一致。
 再次训练时给训练 Notebook 设置一个新目录。推理前会核对矩阵、checkpoint 文件、
@@ -79,4 +81,4 @@ python -B -m unittest discover -s tests -v
 
 自动生成整体MSE、逐时距测试MSE、训练曲线、CV预算曲线和共同样例五类图。运行后，表与抽样数据生成在运行目录的exports子目录，图在figures子目录，checkpoint在各候选子目录。[结果导出器](source/reporting.py)可单独重跑，不构造模型、不调用fit或predict。
 
-需要分阶段运行时，先对本次全部选中候选执行 `--stage validation --config <候选名>`，再执行 `--stage test`，各次使用一致运行选项。全部validation完成前禁止测试；`--stage report` 只读取保存结果。已有validation/test拒绝覆盖；代码、候选集合或运行设置变化后使用新输出目录。
+需要分阶段运行时，先对本次全部选中候选执行 `--stage validation --config <候选名>`，再执行 `--stage test`，各次使用一致运行选项。批量运行中断后，可沿用同一运行选项重跑该阶段，省略 `--config`。程序会核对已完成的候选，再继续处理剩余候选。全部候选完成验证后才开始测试。`--stage report` 读取保存结果并导出报表。代码、候选集合或运行设置变化后使用新输出目录。

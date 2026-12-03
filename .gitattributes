@@ -1,0 +1,2 @@
+# Preserve the LF bytes recorded in the raw-source checksum manifest.
+data/singapore-pm25-hourly-raw.csv text eol=lf
