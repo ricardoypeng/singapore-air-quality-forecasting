@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Singapore East PM2.5 Forecast</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title">
+          <h1 data-i18n="appTitle">Singapore East PM2.5 Forecast</h1>
+          <span class="subtitle" data-i18n="appSubtitle">East Singapore 1–6h Air Quality Forecasting</span>
+        </div>
+        <div class="topbar-right">
+          <div class="model-pill" id="modelPill" title="Validation-selected best model">
+            <span class="dot"></span>
+            <span id="modelNameLabel">Loading model...</span>
+            <span class="divider">·</span>
+            <span id="modelMetricLabel">Val MSE —</span>
+          </div>
+          <button id="langToggle" class="lang-toggle" type="button" aria-label="Switch language">
+            <span class="lang-opt active" data-lang="en">EN</span>
+            <span class="lang-sep">/</span>
+            <span class="lang-opt" data-lang="zh">中</span>
+          </button>
+        </div>
+      </div>
+
+      <nav class="mode-tabs" role="tablist" aria-label="Forecast Mode">
+        <button id="tabHistoricalBtn" class="tab-btn active" data-mode="historical" role="tab" aria-selected="true" aria-controls="historicalPanel">
+          <span data-i18n="tabHistorical">Historical Range</span>
+          <span class="tab-sub" data-i18n="tabHistoricalSub">2017–2024 (Train / Val / Test)</span>
+        </button>
+        <button id="tabCustomBtn" class="tab-btn" data-mode="custom" role="tab" aria-selected="false" aria-controls="customPanel">
+          <span data-i18n="tabCustom">Any Date &amp; Custom</span>
+          <span class="tab-sub" data-i18n="tabCustomSub">Outside Dataset / Future</span>
+        </button>
+      </nav>
+    </header>
+
+    <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+
+    <main>
+      <!-- MODE 1: HISTORICAL RANGE (TRAIN + VALIDATION + TEST) -->
+      <section id="historicalPanel" class="panel" role="tabpanel" aria-labelledby="tabHistoricalBtn">
+        <section class="card controls-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="histHeading">Select Forecast Period (Train / Validation / Test)</h2>
+              <p class="hint" id="datasetSpanHint">Supports the full 2017–2024 dataset (not limited to the test split) in Singapore Time (SGT, UTC+8).</p>
+            </div>
+          </div>
+
+          <div class="quick-presets" id="quickPeriods"></div>
+
+          <form id="rangeForm" class="controls-grid">
+            <label class="field">
+              <span data-i18n="labelStart">Start Time (SGT)</span>
+              <input type="datetime-local" id="rangeStart" required />
+            </label>
+            <label class="field">
+              <span data-i18n="labelEnd">End Time (SGT)</span>
+              <input type="datetime-local" id="rangeEnd" required />
+            </label>
+            <label class="field">
+              <span data-i18n="labelHorizon">Chart Horizon</span>
+              <select id="rangeHorizon">
+                <option value="1" selected>+1h</option>
+                <option value="2">+2h</option>
+                <option value="3">+3h</option>
+                <option value="4">+4h</option>
+                <option value="5">+5h</option>
+                <option value="6">+6h</option>
+              </select>
+            </label>
+            <div class="field action-field">
+              <button type="submit" class="btn-primary" id="runRangeBtn" data-i18n="btnRunRange">Run Forecast</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="metrics-strip" id="rangeMetrics">
+          <div class="metric-card">
+            <span class="metric-label" data-i18n="metricOrigins">Origins</span>
+            <strong class="metric-value" id="mCount">—</strong>
+            <div class="split-tags" id="mSplits"></div>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label" data-i18n="metricMse">6h Overall MSE</span>
+            <strong class="metric-value" id="mMse">—</strong>
+            <span class="metric-note" id="mMseNote">(µg/m³)²</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label" data-i18n="metricRmse">6h Overall RMSE</span>
+            <strong class="metric-value" id="mRmse">—</strong>
+            <span class="metric-note" id="mRmseNote">µg/m³</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label" data-i18n="metricMae">6h Overall MAE</span>
+            <strong class="metric-value" id="mMae">—</strong>
+            <span class="metric-note" id="mMaeNote">µg/m³</span>
+          </div>
+        </section>
+
+        <section class="card chart-card">
+          <div class="card-head">
+            <div>
+              <h3 id="rangeChartTitle" data-i18n="rangeChartDefault">Predicted vs Actual</h3>
+              <p class="hint" data-i18n="rangeChartHint">Click any point on the chart to inspect its full 24h observed history and 1–6h forecast trajectory below.</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i class="swatch swatch-actual"></i><span data-i18n="legendActual">Actual</span></span>
+              <span class="legend-item"><i class="swatch swatch-pred"></i><span data-i18n="legendPred">Predicted</span></span>
+            </div>
+          </div>
+          <div class="chart-wrap" id="rangeChartWrap">
+            <div class="empty-state" data-i18n="emptyRange">Select a time period and click Run Forecast.</div>
+          </div>
+        </section>
+
+        <section class="card detail-card" id="focusCard">
+          <div class="card-head">
+            <div>
+              <h3 id="focusTitle" data-i18n="focusDefaultTitle">Origin Trajectory (24h History → 6h Forecast)</h3>
+              <p class="hint" id="focusSubtitle" data-i18n="focusDefaultSub">Click any point in the period chart above to update.</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i class="swatch swatch-history"></i><span data-i18n="legendHist24">Past 24h Observed</span></span>
+              <span class="legend-item"><i class="swatch swatch-actual"></i><span data-i18n="legendFutureActual">Next 6h Actual</span></span>
+              <span class="legend-item"><i class="swatch swatch-pred"></i><span data-i18n="legendFuturePred">Next 6h Predicted</span></span>
+            </div>
+          </div>
+
+          <div class="detail-grid">
+            <div class="chart-wrap" id="focusChartWrap"></div>
+            <div class="detail-side">
+              <div class="info-box" id="focusContext"></div>
+              <div class="table-wrap">
+                <table class="data-table" id="focusTable">
+                  <thead>
+                    <tr>
+                      <th data-i18n="colStep">Step</th>
+                      <th data-i18n="colTime">Time (SGT)</th>
+                      <th data-i18n="colPred">Pred</th>
+                      <th data-i18n="colActual">Actual</th>
+                      <th data-i18n="colError">Error</th>
+                      <th data-i18n="colBand">Band</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- MODE 2: CUSTOM / ARBITRARY FUTURE TIME -->
+      <section id="customPanel" class="panel hidden" role="tabpanel" aria-labelledby="tabCustomBtn">
+        <section class="card controls-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="customHeading">Forecast Any Date &amp; Time (Outside Dataset)</h2>
+              <p class="hint" data-i18n="customHint">Pick any date and time (e.g., today or future dates). Calendar features are computed dynamically and passed to the same best model.</p>
+            </div>
+          </div>
+
+          <div class="quick-presets" id="scenarioPresets"></div>
+
+          <form id="customForm">
+            <div class="controls-grid">
+              <label class="field">
+                <span data-i18n="labelOrigin">Forecast Origin (SGT)</span>
+                <input type="datetime-local" id="customOrigin" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelWindow">Forecast Window</span>
+                <select id="customHours">
+                  <option value="6" selected>Next 6 hours (Direct)</option>
+                  <option value="12">Next 12 hours (6h Direct + Roll-forward)</option>
+                  <option value="18">Next 18 hours (6h Direct + Roll-forward)</option>
+                  <option value="24">Next 24 hours (6h Direct + Roll-forward)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span data-i18n="labelEastCurrent">Current East PM2.5 (µg/m³)</span>
+                <input type="number" id="cEastCurrent" min="0" max="500" step="any" value="14" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelEastTrend">24h Change Trend (µg/m³)</span>
+                <input type="number" id="cEastTrend" min="-100" max="100" step="any" value="0" required />
+              </label>
+            </div>
+
+            <div class="controls-grid secondary-grid">
+              <label class="field">
+                <span data-i18n="labelRegOffset">Other Regions Offset (µg/m³)</span>
+                <input type="number" id="cRegionalOffset" min="-50" max="50" step="any" value="0.5" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelTemp">Temperature (°C)</span>
+                <input type="number" id="cTemp" min="18" max="42" step="any" value="29.0" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelHumidity">Humidity (%)</span>
+                <input type="number" id="cHumidity" min="20" max="100" step="any" value="76" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelWindSpeed">Wind Speed (m/s)</span>
+                <input type="number" id="cWindSpeed" min="0" max="25" step="any" value="3.2" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelWindDir">Wind Direction (°)</span>
+                <input type="number" id="cWindDir" min="0" max="360" step="any" value="120" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelRain">Hourly Rainfall (mm)</span>
+                <input type="number" id="cRain" min="0" max="120" step="any" value="0.0" required />
+              </label>
+            </div>
+
+            <details class="advanced-box">
+              <summary data-i18n="advSummary">Advanced: Paste Custom 24h East PM2.5 Sequence (Optional)</summary>
+              <label class="field">
+                <span data-i18n="advLabel">24 comma-separated values from t-23h to t0 (leave blank to auto-generate from current value &amp; trend)</span>
+                <textarea id="cHistorySeq" rows="2" placeholder="e.g., 12, 13, 13, 14, ... (24 numbers)"></textarea>
+              </label>
+            </details>
+
+            <div class="form-footer">
+              <button type="submit" class="btn-primary" id="runCustomBtn" data-i18n="btnRunCustom">Generate Forecast</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card chart-card" id="customResultCard">
+          <div class="card-head">
+            <div>
+              <h3 id="customChartTitle" data-i18n="customChartDefault">Custom Forecast</h3>
+              <p class="hint" id="customChartSub" data-i18n="customChartHint">Solid teal line shows direct 1–6h model output; dashed purple line (>6h) shows 6h roll-forward extension assuming constant weather.</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i class="swatch swatch-history"></i><span data-i18n="legendInput24">24h Input History</span></span>
+              <span class="legend-item"><i class="swatch swatch-pred"></i><span data-i18n="legendDirect">Direct (+1–6h)</span></span>
+              <span class="legend-item"><i class="swatch swatch-roll"></i><span data-i18n="legendRoll">Roll-forward (&gt;6h)</span></span>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div class="chart-wrap" id="customChartWrap">
+              <div class="empty-state" data-i18n="emptyCustom">Configure the time and conditions, then click Generate Forecast.</div>
+            </div>
+            <div class="detail-side">
+              <div class="table-wrap">
+                <table class="data-table" id="customTable">
+                  <thead>
+                    <tr>
+                      <th data-i18n="colStep">Step</th>
+                      <th data-i18n="colForecastTime">Forecast Time (SGT)</th>
+                      <th data-i18n="colPm25">PM2.5 (µg/m³)</th>
+                      <th data-i18n="colMethod">Mode</th>
+                      <th data-i18n="colBand">Band</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span data-i18n="footerLeft">Singapore Air Quality Forecasting · East Region PM2.5 (1–6h Direct Model)</span>
+      <span id="footerMeta"></span>
+    </footer>
+  </div>
+
+  <div id="chartTooltip" class="tooltip hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
