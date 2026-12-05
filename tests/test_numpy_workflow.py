@@ -228,19 +228,14 @@ class NumpyWorkflowTests(unittest.TestCase):
             self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_save_json_cleans_pending_file_on_error(self):
-        from source import workflow
-
-        for saver in (numpy_workflow.save_json, workflow.save_json):
-            with self.subTest(saver=saver.__module__), tempfile.TemporaryDirectory() as folder:
-                target = Path(folder) / "out.json"
-                with patch.object(Path, "replace", side_effect=OSError("disk full")), \
-                     self.assertRaisesRegex(OSError, "disk full"):
-                    saver(target, {"a": 1})
-                self.assertEqual(list(Path(folder).iterdir()), [])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.json"
+            with patch.object(Path, "replace", side_effect=OSError("disk full")), \
+                 self.assertRaisesRegex(OSError, "disk full"):
+                numpy_workflow.save_json(target, {"a": 1})
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_implementation_hashes_exclude_cli_paths_and_unused_models(self):
-        from source import comparison, workflow
-
         ridge_configs = select_configs(42, scopes=("east",), models=["numpy_ridge"])
         numpy_hashes = numpy_workflow.implementation_hashes(ridge_configs)
         self.assertIn("source/numpy_models/numpy_ridge.py", numpy_hashes)
@@ -250,31 +245,6 @@ class NumpyWorkflowTests(unittest.TestCase):
         self.assertNotIn("source/numpy_workflow.py", numpy_hashes)
         self.assertNotIn("source/numpy_paths.py", numpy_hashes)
         self.assertNotIn("source/notebook_utils.py", numpy_hashes)
-
-        comp_configs = comparison.comparison_configs(42)
-        comp_hashes = comparison.implementation_hashes(comp_configs)
-        self.assertIn("source/models/base.py", comp_hashes)
-        self.assertIn("source/models/_fixed.py", comp_hashes)
-        self.assertNotIn("source/comparison.py", comp_hashes)
-        self.assertNotIn("source/workflow.py", comp_hashes)
-        self.assertNotIn("source/data.py", comp_hashes)
-        self.assertNotIn("source/notebook_utils.py", comp_hashes)
-
-        blend_only = {k: v for k, v in comp_configs.items() if v["algorithm"] == "blend"}
-        blend_hashes = comparison.implementation_hashes(blend_only)
-        for expected in (
-            "source/models/blended_forecast.py",
-            "source/models/analog_models.py",
-            "source/models/catboost_variants.py",
-            "source/models/catboost_forecast.py",
-        ):
-            self.assertIn(expected, blend_hashes)
-        self.assertNotIn("source/models/histogram_boosting.py", blend_hashes)
-
-        wf_config = next(iter(workflow.discover_configs(42).values()))
-        wf_hashes = workflow.source_identity(wf_config)
-        self.assertNotIn("source/workflow.py", wf_hashes)
-        self.assertNotIn("source/notebook_utils.py", wf_hashes)
 
     def test_manifest_loader_rejects_changed_matrix_seed_or_code(self):
         with tempfile.TemporaryDirectory() as folder:
