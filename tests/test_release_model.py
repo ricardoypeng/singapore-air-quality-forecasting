@@ -525,6 +525,7 @@ class BuildReleaseModelTests(unittest.TestCase):
         self.assertNotIn("model_artifacts/current/", dockerfile)
         self.assertIn("--only-binary=:all:", dockerfile)
         self.assertIn('HOME="/tmp"', dockerfile)
+        self.assertIn("install -d -m 0755 /app/artifacts", dockerfile)
         self.assertIn("ARG ARTIFACTS_DIR=docker_artifacts", dockerfile)
         self.assertIn("COPY --chmod=0444 ${ARTIFACTS_DIR}/${MODEL_NAME}.joblib", dockerfile)
         self.assertIn("COPY --chmod=0444 ${ARTIFACTS_DIR}/matrices.npz", dockerfile)

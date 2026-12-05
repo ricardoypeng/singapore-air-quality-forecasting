@@ -37,7 +37,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PM25_MANIFEST_PATH="/app/artifacts/model_manifest.json"
 
 RUN groupadd --gid 10001 appuser && \
-    useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
+    useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser && \
+    install -d -m 0755 /app/artifacts
 
 WORKDIR /app
 
