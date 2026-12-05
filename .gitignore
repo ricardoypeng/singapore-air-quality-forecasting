@@ -24,6 +24,8 @@ CLAUDE.md
 /results/
 /experiment/
 /dependencies/
+/model_artifacts/
+/docker_artifacts/
 *.pkl
 *.npz
 *.joblib

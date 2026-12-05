@@ -1,0 +1,785 @@
+name: CD (Config-Driven Train, Verify, Promote & Sign)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "production_model.json"
+      - "data/**"
+      - "frontend/**"
+      - "source/**"
+      - "requirements.txt"
+      - "docker/**"
+      - ".github/workflows/cd.yml"
+      - "!**/*.md"
+      - "!source/numpy_*/**"
+      - "!source/numpy_*.py"
+  workflow_dispatch:
+    inputs:
+      force_retrain:
+        description: "Bypass cached model artifacts and retrain from versioned raw data"
+        required: false
+        default: false
+        type: boolean
+      rollback_digest:
+        description: "Optional signed image digest (sha256:...) to explicitly roll back :prod on main"
+        required: false
+        default: ""
+        type: string
+
+# Least privilege by default for public repositories
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  PYTHON_VERSION: "3.10"
+  COSIGN_RELEASE: "v2.6.1"
+
+jobs:
+  build-and-verify:
+    name: Build & Smoke-Test Hardened Container
+    if: ${{ (inputs.rollback_digest || '') == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+      digest: ${{ steps.build_push.outputs.digest }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      model_name: ${{ steps.model_cfg.outputs.model_name }}
+      model_version: ${{ steps.cache_key.outputs.model_version }}
+      val_mse: ${{ steps.manifest.outputs.val_mse }}
+      val_rmse: ${{ steps.manifest.outputs.val_rmse }}
+      val_mae: ${{ steps.manifest.outputs.val_mae }}
+      gate_max_val_mse: ${{ steps.manifest.outputs.gate_max_val_mse }}
+      checkpoint_sha256: ${{ steps.manifest.outputs.checkpoint_sha256 }}
+      matrices_sha256: ${{ steps.manifest.outputs.matrices_sha256 }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          REPO_NAME: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${SHA:0:12}"
+          echo "image_ref=${REGISTRY}/${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "app_version=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Read and validate production_model.json
+        id: model_cfg
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import re
+          from pathlib import Path
+
+          cfg = json.loads(Path("production_model.json").read_text(encoding="utf-8"))
+          if not isinstance(cfg, dict):
+              raise ValueError("production_model.json must be a JSON object")
+          raw_name = cfg.get("model_name")
+          if not isinstance(raw_name, str):
+              raise ValueError(f"Invalid model_name: {raw_name!r}")
+          model_name = raw_name.strip()
+          if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$", model_name):
+              raise ValueError(f"Invalid model_name: {model_name!r}")
+          raw_mse = cfg.get("max_val_mse")
+          if isinstance(raw_mse, bool) or not isinstance(raw_mse, (int, float)):
+              raise ValueError("max_val_mse must be a finite positive number")
+          max_val_mse = float(raw_mse)
+          if not math.isfinite(max_val_mse) or max_val_mse <= 0:
+              raise ValueError(f"Invalid max_val_mse: {max_val_mse!r}")
+          raw_seed = cfg.get("seed", 42)
+          raw_threads = cfg.get("threads", 4)
+          if (
+              isinstance(raw_seed, bool)
+              or not isinstance(raw_seed, int)
+              or raw_seed < 0
+              or isinstance(raw_threads, bool)
+              or not isinstance(raw_threads, int)
+              or raw_threads < 1
+          ):
+              raise ValueError("seed must be an integer >= 0 and threads must be an integer >= 1")
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"model_name={model_name}\n")
+              fh.write(f"max_val_mse={max_val_mse}\n")
+          print(f"Configured production model: {model_name} (max_val_mse={max_val_mse})")
+          PY
+
+      - name: Verify raw observation SHA-256 checksums before cache lookup
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          root = Path(".").resolve()
+          raw_prov = json.loads((root / "data/raw_sources.json").read_text(encoding="utf-8"))
+          for rel_path, expected in raw_prov["sha256"].items():
+              actual = hashlib.sha256((root / rel_path).read_bytes()).hexdigest()
+              if actual != expected:
+                  raise ValueError(f"Raw source checksum mismatch: {rel_path}")
+
+          s107_dir = root / "data/weather_raw_s107"
+          s107_sources = json.loads((s107_dir / "sources.json").read_text(encoding="utf-8"))["files"]
+          for name, meta in s107_sources.items():
+              actual = hashlib.sha256((s107_dir / name).read_bytes()).hexdigest()
+              if actual != meta["sha256"]:
+                  raise ValueError(f"S107 raw checksum mismatch: {name}")
+
+          print(f"Verified {len(raw_prov['sha256'])} raw sources and {len(s107_sources)} S107 archives.")
+          PY
+
+      - name: Compute deterministic model cache key
+        id: cache_key
+        env:
+          MODEL_NAME: ${{ steps.model_cfg.outputs.model_name }}
+          # Keep in sync with any new training/data-prep modules under source/ (verified by tests/test_release_model.py).
+          FINGERPRINT: ${{ hashFiles('production_model.json', 'data/raw_sources.json', 'data/weather_raw_s107/sources.json', 'requirements.txt', 'source/prepare*.py', 'source/build_experiment_matrices.py', 'source/build_release_model.py', 'source/comparison.py', 'source/data.py', 'source/east_weather_data.py', 'source/experiment_*.py', 'source/features.py', 'source/forecasting.py', 'source/models/**/*.py', 'source/notebook_utils.py', 'source/workflow.py') }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          SHORT_FP="${FINGERPRINT:0:16}"
+          PREFIX="pm25-model-py${PYTHON_VERSION}-${MODEL_NAME}-${SHORT_FP}-"
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "save_key=${PREFIX}${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "model_version=${MODEL_NAME}-${SHORT_FP}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached model artifacts
+        id: model_cache
+        if: ${{ !inputs.force_retrain }}
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: model_artifacts
+          key: ${{ steps.cache_key.outputs.save_key }}
+          restore-keys: |
+            ${{ steps.cache_key.outputs.prefix }}
+
+      - name: Verify cached model checksums and manifest gate
+        id: verify_cache
+        if: steps.model_cache.outputs.cache-matched-key != ''
+        env:
+          MODEL_NAME: ${{ steps.model_cfg.outputs.model_name }}
+          EXPECTED_MAX_VAL_MSE: ${{ steps.model_cfg.outputs.max_val_mse }}
+        run: |
+          set -euo pipefail
+          if python3 -B source/verify_release_bundle.py \
+            --bundle-dir model_artifacts/current \
+            --model-name "${MODEL_NAME}" \
+            --max-val-mse "${EXPECTED_MAX_VAL_MSE}" \
+            && (cd model_artifacts/current && sha256sum -c SHA256SUMS); then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+            echo "Cached model artifacts and manifest verified successfully; skipping training."
+          else
+            echo "::warning::Cached model artifacts or manifest failed verification; rebuilding from scratch."
+            rm -rf model_artifacts
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.10 (only when training is needed)
+        if: steps.verify_cache.outputs.valid != 'true'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Rebuild data and train configured production model with MSE gate
+        if: steps.verify_cache.outputs.valid != 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt
+          python -B -m source.prepare
+          python -B -m source.prepare_recent_weather
+          python -B -m source.build_experiment_matrices
+          python -B -m source.build_release_model \
+            --config production_model.json \
+            --output-dir model_artifacts
+          (cd model_artifacts/current && sha256sum -c SHA256SUMS)
+
+      - name: Extract model evaluation manifest metadata and stage Docker artifacts
+        id: manifest
+        env:
+          MODEL_NAME: ${{ steps.model_cfg.outputs.model_name }}
+          EXPECTED_MAX_VAL_MSE: ${{ steps.model_cfg.outputs.max_val_mse }}
+        run: |
+          set -euo pipefail
+          python3 -B source/verify_release_bundle.py \
+            --bundle-dir model_artifacts/current \
+            --model-name "${MODEL_NAME}" \
+            --max-val-mse "${EXPECTED_MAX_VAL_MSE}" \
+            --stage-dir docker_artifacts \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU for multi-arch builds (main branch only)
+        if: github.ref == 'refs/heads/main'
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebc0f2113d49fb88ea785461994 # v3.10.0
+
+      - name: Log in to GHCR (main branch only)
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@9780b0c442fcf1117581c67fc1622c7aeff33f9e # v3.3.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build once and push immutable candidate image to GHCR (main branch)
+        id: build_push
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@0adf9959216b96bec444f325f1e493d4aa344497 # v6.14.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.image_ref }}:candidate-${{ steps.meta.outputs.app_version }}
+          build-args: |
+            MODEL_NAME=${{ steps.model_cfg.outputs.model_name }}
+            APP_VERSION=${{ steps.meta.outputs.app_version }}
+            MODEL_VERSION=${{ steps.cache_key.outputs.model_version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            com.pm25.model.name=${{ steps.model_cfg.outputs.model_name }}
+            com.pm25.model.version=${{ steps.cache_key.outputs.model_version }}
+            com.pm25.model.val_mse=${{ steps.manifest.outputs.val_mse }}
+            com.pm25.model.max_val_mse=${{ steps.manifest.outputs.gate_max_val_mse }}
+            com.pm25.model.manifest_sha256=${{ steps.manifest.outputs.manifest_sha256 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build local candidate image for dry-run smoke test (non-main branch)
+        if: github.ref != 'refs/heads/main'
+        uses: docker/build-push-action@0adf9959216b96bec444f325f1e493d4aa344497 # v6.14.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          provenance: false
+          tags: pm25-candidate:smoke
+          build-args: |
+            MODEL_NAME=${{ steps.model_cfg.outputs.model_name }}
+            APP_VERSION=${{ steps.meta.outputs.app_version }}
+            MODEL_VERSION=${{ steps.cache_key.outputs.model_version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            com.pm25.model.name=${{ steps.model_cfg.outputs.model_name }}
+            com.pm25.model.version=${{ steps.cache_key.outputs.model_version }}
+            com.pm25.model.val_mse=${{ steps.manifest.outputs.val_mse }}
+            com.pm25.model.max_val_mse=${{ steps.manifest.outputs.gate_max_val_mse }}
+            com.pm25.model.manifest_sha256=${{ steps.manifest.outputs.manifest_sha256 }}
+          cache-from: type=gha
+
+      - name: Run hardened container smoke tests against exact candidate image
+        env:
+          TEST_IMAGE: ${{ github.ref == 'refs/heads/main' && format('{0}@{1}', steps.meta.outputs.image_ref, steps.build_push.outputs.digest) || 'pm25-candidate:smoke' }}
+          EXPECTED_MODEL_NAME: ${{ steps.model_cfg.outputs.model_name }}
+          EXPECTED_APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          EXPECTED_MODEL_VERSION: ${{ steps.cache_key.outputs.model_version }}
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f pm25-smoke >/dev/null 2>&1 || true
+            rm -f /tmp/health.json
+          }
+          trap cleanup EXIT
+
+          echo "Smoke testing exact image: ${TEST_IMAGE}"
+          docker run -d --name pm25-smoke \
+            -p 127.0.0.1:18000:8000 \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --memory=1536m \
+            "${TEST_IMAGE}"
+
+          rm -f /tmp/health.json
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18000/api/health >/tmp/health.json 2>/dev/null; then
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' pm25-smoke 2>/dev/null || echo false)" != "true" ]; then
+              echo "::error::Container exited unexpectedly during startup"
+              docker logs pm25-smoke || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ ! -s /tmp/health.json ]; then
+            echo "::error::Container failed to become healthy within 60s"
+            docker logs pm25-smoke || true
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import urllib.request
+
+          expected_model = os.environ["EXPECTED_MODEL_NAME"]
+          with open("/tmp/health.json", encoding="utf-8") as fh:
+              health = json.load(fh)
+          assert health["status"] == "ok", health
+          assert health["model"] == expected_model, health
+          assert health["app_version"] == os.environ["EXPECTED_APP_VERSION"], health
+          assert health["model_version"] == os.environ["EXPECTED_MODEL_VERSION"], health
+
+          with urllib.request.urlopen("http://127.0.0.1:18000/", timeout=10) as resp:
+              assert resp.status == 200, resp.status
+
+          with urllib.request.urlopen("http://127.0.0.1:18000/api/meta", timeout=10) as resp:
+              meta = json.loads(resp.read().decode("utf-8"))
+              assert meta["model_name"] == expected_model, meta
+              assert (meta.get("model_manifest") or {}).get("model_name") == expected_model, meta
+              latest_origin = meta["dataset_range"]["last"]
+
+          origin_req = urllib.request.Request(
+              "http://127.0.0.1:18000/api/predict/origin",
+              data=json.dumps({"origin": latest_origin}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(origin_req, timeout=20) as resp:
+              origin_pred = json.loads(resp.read().decode("utf-8"))
+              origin_values = origin_pred["predicted"]
+              assert len(origin_values) == 6 and all(
+                  not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+                  for v in origin_values
+              ), origin_values
+
+          req = urllib.request.Request(
+              "http://127.0.0.1:18000/api/predict/custom",
+              data=json.dumps({
+                  "origin": "2026-06-01T12:00",
+                  "forecast_hours": 6,
+                  "east_current": 14.0,
+                  "temperature_c": 29.0,
+                  "humidity_pct": 76.0,
+                  "wind_speed_ms": 3.2,
+                  "wind_dir_deg": 120.0,
+                  "rainfall_mm": 0.0,
+              }).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              pred = json.loads(resp.read().decode("utf-8"))
+              values = pred["predicted"]
+              assert len(values) == 6 and all(
+                  not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+                  for v in values
+              ), values
+          print("All hardened container smoke tests passed:", health)
+          PY
+
+          docker exec pm25-smoke test -f /app/artifacts/model_manifest.json
+          test "$(docker exec pm25-smoke id -u)" = "10001"
+          # Hold an open unfinished HTTP connection during SIGTERM to verify bounded shutdown drain
+          python3 - <<'PY'
+          import socket
+          import subprocess
+          import sys
+
+          sock = socket.create_connection(("127.0.0.1", 18000), timeout=5)
+          try:
+              sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+              subprocess.run(["docker", "stop", "-t", "10", "pm25-smoke"], check=True, stdout=subprocess.DEVNULL)
+          finally:
+              sock.close()
+
+          exit_code = subprocess.check_output(
+              ["docker", "inspect", "-f", "{{.State.ExitCode}}", "pm25-smoke"],
+              text=True,
+          ).strip()
+          if exit_code != "0":
+              print(f"::error::Container did not exit cleanly on SIGTERM with open request (exit code: {exit_code})", file=sys.stderr)
+              subprocess.run(["docker", "logs", "pm25-smoke"], check=False)
+              sys.exit(1)
+          print("Verified bounded graceful shutdown with active unfinished request (exit code 0).")
+          PY
+
+      - name: Save verified model artifacts to cache
+        if: steps.verify_cache.outputs.valid != 'true'
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: model_artifacts
+          key: ${{ steps.cache_key.outputs.save_key }}
+
+  promote-production:
+    name: Promote & Sign Production Image
+    needs: build-and-verify
+    if: ${{ github.ref == 'refs/heads/main' && (inputs.rollback_digest || '') == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: cd-production-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
+    environment:
+      name: production
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout main history for monotonic promotion check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard against overwriting newer :prod with an older commit
+        env:
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          class _CrossHostSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  orig = urllib.parse.urlsplit(req.full_url)
+                  dest = urllib.parse.urlsplit(new_req.full_url)
+                  if (orig.scheme.lower(), orig.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
+                      for hdr in list(new_req.headers):
+                          if hdr.lower() == "authorization":
+                              del new_req.headers[hdr]
+                      for hdr in list(new_req.unredirected_hdrs):
+                          if hdr.lower() == "authorization":
+                              del new_req.unredirected_hdrs[hdr]
+                  return new_req
+
+          opener = urllib.request.build_opener(_CrossHostSafeRedirectHandler())
+
+          repo_lower = os.environ["REPO"].lower()
+          actor = os.environ["ACTOR"]
+          token = os.environ["GITHUB_TOKEN"]
+          target_sha = os.environ["TARGET_SHA"]
+
+          basic = base64.b64encode(f"{actor}:{token}".encode("utf-8")).decode("ascii")
+          token_req = urllib.request.Request(
+              f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo_lower}:pull",
+              headers={"Authorization": f"Basic {basic}"},
+          )
+          with opener.open(token_req, timeout=15) as resp:
+              bearer = json.loads(resp.read().decode("utf-8"))["token"]
+
+          accept = ", ".join([
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          ])
+          manifest_req = urllib.request.Request(
+              f"https://ghcr.io/v2/{repo_lower}/manifests/prod",
+              headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
+          )
+          try:
+              with opener.open(manifest_req, timeout=15) as resp:
+                  manifest = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print("No existing :prod image found; allowing initial production promotion.")
+                  raise SystemExit(0)
+              raise
+
+          # Unwrap multi-arch OCI index / manifest list (e.g., linux/amd64 + linux/arm64)
+          if "manifests" in manifest and manifest["manifests"]:
+              candidates = [
+                  m for m in manifest["manifests"]
+                  if (m.get("annotations") or {}).get("vnd.docker.reference.type") != "attestation-manifest"
+                  and (m.get("platform") or {}).get("architecture") != "unknown"
+              ]
+              preferred = next(
+                  (
+                      m for m in candidates
+                      if (m.get("platform") or {}).get("os") == "linux"
+                      and (m.get("platform") or {}).get("architecture") == "amd64"
+                  ),
+                  candidates[0] if candidates else None,
+              )
+              if preferred is None:
+                  raise RuntimeError("Existing :prod OCI index contains no runnable image manifest.")
+              child_req = urllib.request.Request(
+                  f"https://ghcr.io/v2/{repo_lower}/manifests/{preferred['digest']}",
+                  headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
+              )
+              with opener.open(child_req, timeout=15) as resp:
+                  manifest = json.loads(resp.read().decode("utf-8"))
+
+          config_digest = manifest["config"]["digest"]
+          cfg_req = urllib.request.Request(
+              f"https://ghcr.io/v2/{repo_lower}/blobs/{config_digest}",
+              headers={"Authorization": f"Bearer {bearer}"},
+          )
+          with opener.open(cfg_req, timeout=15) as resp:
+              cfg = json.loads(resp.read().decode("utf-8"))
+
+          prod_rev = ((cfg.get("config") or {}).get("Labels") or {}).get("org.opencontainers.image.revision")
+          if not isinstance(prod_rev, str) or not re.fullmatch(r"[0-9a-f]{40}", prod_rev):
+              raise RuntimeError(
+                  f"Existing :prod image has missing or invalid org.opencontainers.image.revision label ({prod_rev!r}); "
+                  "refusing automatic overwrite."
+              )
+
+          is_ancestor = subprocess.run(
+              ["git", "merge-base", "--is-ancestor", prod_rev, target_sha],
+              check=False,
+          ).returncode == 0
+          if not is_ancestor:
+              raise RuntimeError(
+                  f"Refusing to promote older or unrelated revision {target_sha} over current :prod revision {prod_rev}. "
+                  "Use workflow_dispatch with rollback_digest for an explicit rollback."
+              )
+
+          print(f"Monotonic promotion check passed: :prod={prod_rev} <= target={target_sha}")
+          PY
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebc0f2113d49fb88ea785461994 # v3.10.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fcf1117581c67fc1622c7aeff33f9e # v3.3.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+
+      - name: Sign immutable image digest with Sigstore Cosign (keyless OIDC)
+        id: cosign_sign
+        env:
+          IMAGE_REF: ${{ needs.build-and-verify.outputs.image_ref }}
+          DIGEST: ${{ needs.build-and-verify.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          COSIGN_VER="$(cosign version --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("gitVersion") or d.get("GitVersion") or "unknown")' 2>/dev/null || echo "unknown")"
+          echo "cosign_version=${COSIGN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Signing with Cosign ${COSIGN_VER}"
+          cosign sign --yes --recursive "${IMAGE_REF}@${DIGEST}"
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/cd.yml@refs/heads/main" \
+            "${IMAGE_REF}@${DIGEST}"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ needs.build-and-verify.outputs.image_ref }}
+          subject-digest: ${{ needs.build-and-verify.outputs.digest }}
+          push-to-registry: true
+
+      - name: Promote signed digest to :prod and version tag and assert exact digest match
+        env:
+          IMAGE_REF: ${{ needs.build-and-verify.outputs.image_ref }}
+          DIGEST: ${{ needs.build-and-verify.outputs.digest }}
+          APP_VERSION: ${{ needs.build-and-verify.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${IMAGE_REF}:prod" \
+            --tag "${IMAGE_REF}:${APP_VERSION}" \
+            "${IMAGE_REF}@${DIGEST}"
+
+          for tag in prod "${APP_VERSION}"; do
+            TAG_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REF}:${tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            echo "Verified :${tag} digest: ${TAG_DIGEST}"
+            if [ "${TAG_DIGEST}" != "${DIGEST}" ]; then
+              echo "::error::Promoted :${tag} digest (${TAG_DIGEST}) does not match signed digest (${DIGEST})"
+              exit 1
+            fi
+          done
+
+      - name: Write deployment summary
+        env:
+          IMAGE_REF: ${{ needs.build-and-verify.outputs.image_ref }}
+          DIGEST: ${{ needs.build-and-verify.outputs.digest }}
+          APP_VERSION: ${{ needs.build-and-verify.outputs.app_version }}
+          MODEL_NAME: ${{ needs.build-and-verify.outputs.model_name }}
+          MODEL_VERSION: ${{ needs.build-and-verify.outputs.model_version }}
+          VAL_MSE: ${{ needs.build-and-verify.outputs.val_mse }}
+          VAL_RMSE: ${{ needs.build-and-verify.outputs.val_rmse }}
+          VAL_MAE: ${{ needs.build-and-verify.outputs.val_mae }}
+          GATE_MAX_VAL_MSE: ${{ needs.build-and-verify.outputs.gate_max_val_mse }}
+          CHECKPOINT_SHA256: ${{ needs.build-and-verify.outputs.checkpoint_sha256 }}
+          MATRICES_SHA256: ${{ needs.build-and-verify.outputs.matrices_sha256 }}
+          MANIFEST_SHA256: ${{ needs.build-and-verify.outputs.manifest_sha256 }}
+          COSIGN_VERSION: ${{ steps.cosign_sign.outputs.cosign_version }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "### Production Image Promoted & Signed"
+            echo ""
+            echo "- **Immutable Image**: \`${IMAGE_REF}@${DIGEST}\`"
+            echo "- **Production Tag**: \`${IMAGE_REF}:prod\` (verified digest match)"
+            echo "- **App Version**: \`${APP_VERSION}\`"
+            echo "- **Model Name**: \`${MODEL_NAME}\`"
+            echo "- **Model Version**: \`${MODEL_VERSION}\`"
+            echo "- **Validation Metrics**: MSE=\`${VAL_MSE}\` (gate <= \`${GATE_MAX_VAL_MSE}\`), RMSE=\`${VAL_RMSE}\`, MAE=\`${VAL_MAE}\`"
+            echo "- **Model Manifest (in-image)**: \`/app/artifacts/model_manifest.json\` (\`sha256:${MANIFEST_SHA256}\`)"
+            echo "- **Checkpoint SHA-256**: \`${CHECKPOINT_SHA256}\`"
+            echo "- **Matrices SHA-256**: \`${MATRICES_SHA256}\`"
+            echo "- **Signed with Cosign**: \`${COSIGN_VERSION}\`"
+            echo ""
+            echo "#### Signature Verification Command (use the same Cosign major version as \`${COSIGN_VERSION}\`)"
+            echo '```bash'
+            echo "cosign verify \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\"
+            echo "  --certificate-identity \"https://github.com/${REPO}/.github/workflows/cd.yml@refs/heads/main\" \\"
+            echo "  \"${IMAGE_REF}@${DIGEST}\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  reject-non-main-rollback:
+    name: Reject Rollback on Non-Main Branch
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && (inputs.rollback_digest || '') != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail fast on non-main rollback
+        env:
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          echo "::error::rollback_digest is only permitted on refs/heads/main (got ${CURRENT_REF})"
+          exit 1
+
+  rollback-production:
+    name: Explicit Rollback of Production Tag
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.rollback_digest || '') != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: cd-production-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
+    environment:
+      name: production
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Validate rollback digest and compute image ref
+        id: target
+        env:
+          REPO_NAME: ${{ github.repository }}
+          ROLLBACK_DIGEST: ${{ inputs.rollback_digest }}
+        run: |
+          set -euo pipefail
+          ROLLBACK_DIGEST="${ROLLBACK_DIGEST#"${ROLLBACK_DIGEST%%[![:space:]]*}"}"
+          ROLLBACK_DIGEST="${ROLLBACK_DIGEST%"${ROLLBACK_DIGEST##*[![:space:]]}"}"
+          if [[ ! "${ROLLBACK_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid rollback_digest format (expected sha256:<64 hex chars>): ${ROLLBACK_DIGEST}"
+            exit 1
+          fi
+          IMAGE_LOWER="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          echo "image_ref=${REGISTRY}/${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "digest=${ROLLBACK_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebc0f2113d49fb88ea785461994 # v3.10.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fcf1117581c67fc1622c7aeff33f9e # v3.3.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+
+      - name: Verify Cosign signature of rollback target digest
+        env:
+          IMAGE_REF: ${{ steps.target.outputs.image_ref }}
+          DIGEST: ${{ steps.target.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/cd.yml@refs/heads/main" \
+            "${IMAGE_REF}@${DIGEST}"
+
+      - name: Point :prod tag to verified rollback digest
+        env:
+          IMAGE_REF: ${{ steps.target.outputs.image_ref }}
+          DIGEST: ${{ steps.target.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${IMAGE_REF}:prod" \
+            "${IMAGE_REF}@${DIGEST}"
+
+          PROD_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REF}:prod" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "Verified rolled-back :prod digest: ${PROD_DIGEST}"
+          if [ "${PROD_DIGEST}" != "${DIGEST}" ]; then
+            echo "::error::Rolled-back :prod digest (${PROD_DIGEST}) does not match target (${DIGEST})"
+            exit 1
+          fi
+
+      - name: Write rollback summary
+        env:
+          IMAGE_REF: ${{ steps.target.outputs.image_ref }}
+          DIGEST: ${{ steps.target.outputs.digest }}
+        run: |
+          {
+            echo "### Production Tag Rolled Back"
+            echo ""
+            echo "- **Target Verified Digest**: \`${IMAGE_REF}@${DIGEST}\`"
+            echo "- **Production Tag**: \`${IMAGE_REF}:prod\` (verified digest match & Cosign signature)"
+          } >> "$GITHUB_STEP_SUMMARY"

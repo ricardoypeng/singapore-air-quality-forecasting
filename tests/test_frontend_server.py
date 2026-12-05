@@ -161,6 +161,170 @@ class FrontendServerHelpersTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     server._resolve_paths()
 
+            # Whitespace-only env vars fall back to defaults consistently
+            with (
+                patch.object(server, "DEFAULT_CHECKPOINTS_DIR", root),
+                patch.object(server, "DEFAULT_MATRIX_PATH", default_matrix),
+                patch.dict(
+                    "os.environ",
+                    {"PM25_CHECKPOINT_PATH": "   ", "PM25_MATRICES_PATH": " \t "},
+                    clear=True,
+                ),
+            ):
+                ckpt, mat = server._resolve_paths()
+                self.assertEqual(ckpt, default_ckpt.resolve())
+                self.assertEqual(mat, default_matrix.resolve())
+
+    def test_resolve_startup_paths_pins_shared_current_symlink_across_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "model_artifacts"
+            rel_a = bundle / "releases" / "20260101T000000Z_aaaa"
+            rel_b = bundle / "releases" / "20260102T000000Z_bbbb"
+            for rel in (rel_a, rel_b):
+                rel.mkdir(parents=True)
+                (rel / f"{server.BEST_MODEL_NAME}.joblib").write_bytes(b"ckpt")
+                (rel / "matrices.npz").write_bytes(b"mat")
+                (rel / "model_manifest.json").write_text('{"model_name": "blend_catboost_80_analog_20"}\n', encoding="utf-8")
+
+            current = bundle / "current"
+            current.symlink_to(Path("releases") / rel_a.name)
+
+            orig_resolve_parent = server._resolve_pinned_parent
+            switched = False
+
+            def _resolve_and_switch(parent: Path, cache: dict[str, Path]) -> Path:
+                nonlocal switched
+                resolved = orig_resolve_parent(parent, cache)
+                if not switched:
+                    switched = True
+                    tmp_link = bundle / ".current.swap.tmp"
+                    tmp_link.symlink_to(Path("releases") / rel_b.name)
+                    tmp_link.replace(current)
+                return resolved
+
+            with (
+                patch.object(server, "_resolve_pinned_parent", side_effect=_resolve_and_switch),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "PM25_CHECKPOINT_PATH": str(current / f"{server.BEST_MODEL_NAME}.joblib"),
+                        "PM25_MATRICES_PATH": str(current / "matrices.npz"),
+                        "PM25_MANIFEST_PATH": str(current / "model_manifest.json"),
+                    },
+                    clear=True,
+                ),
+            ):
+                ckpt, mat, manifest = server._resolve_startup_paths()
+
+            self.assertEqual(ckpt.parent, rel_a.resolve())
+            self.assertEqual(mat.parent, rel_a.resolve())
+            self.assertIsNotNone(manifest)
+            self.assertEqual(manifest.parent, rel_a.resolve())
+
+    def test_load_startup_service_holds_shared_release_lock_against_concurrent_pruning(self):
+        import threading
+        from source import build_release_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "model_artifacts"
+            rel_a = bundle / "releases" / "20260101T000000Z_aaaa"
+            rel_a.mkdir(parents=True)
+            ckpt_a, cohorts = _build_synthetic_artifacts(rel_a)
+            mat_a = rel_a / "matrices.npz"
+            mat_a.write_bytes(b"synthetic-matrix-a")
+            (rel_a / "model_manifest.json").write_text(
+                json.dumps({"model_name": server.BEST_MODEL_NAME}),
+                encoding="utf-8",
+            )
+            current = bundle / "current"
+            current.symlink_to(Path("releases") / rel_a.name)
+            (bundle / ".release.lock").write_text("", encoding="utf-8")
+
+            src_matrix = root / "src_matrices.npz"
+            src_matrix.write_bytes(b"synthetic-matrix-b")
+
+            reader_entered = threading.Event()
+            allow_reader_finish = threading.Event()
+            writer_done = threading.Event()
+            writer_errors: list[BaseException] = []
+
+            def _slow_load_cohort(path: Path, split: str) -> Cohort:
+                reader_entered.set()
+                allow_reader_finish.wait(timeout=5.0)
+                # Ensure the pinned release directory and checkpoint still exist while reading
+                self.assertTrue(path.is_file())
+                self.assertTrue(ckpt_a.is_file())
+                return cohorts[split]
+
+            fake_payload = {
+                "model": {"weights": [1, 2, 3]},
+                "config": {"input_profile": "recent_compact"},
+                "encoder": None,
+                "budget": 10,
+                "training_origins": 100,
+                "validation": {"mse": 33.9715, "rmse": 5.8285, "mae": 3.5},
+            }
+
+            def _run_writer() -> None:
+                try:
+                    reader_entered.wait(timeout=5.0)
+                    build_release_model.build_release_bundle(
+                        src_matrix,
+                        bundle,
+                        max_val_mse=35.0,
+                        git_sha="newsha",
+                    )
+                except BaseException as exc:  # pragma: no cover - asserted below
+                    writer_errors.append(exc)
+                finally:
+                    writer_done.set()
+
+            with (
+                patch.object(server, "load_cohort", side_effect=_slow_load_cohort),
+                patch.object(build_release_model, "comparison_configs", return_value={server.BEST_MODEL_NAME: {"algorithm": "blend"}}),
+                patch.object(build_release_model, "implementation_hashes", return_value={}),
+                patch.object(build_release_model, "load_cohort", side_effect=["train", "valid"]),
+                patch.object(build_release_model, "prepare_designs", return_value={}),
+                patch.object(build_release_model, "train_candidate", return_value=fake_payload),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "PM25_CHECKPOINT_PATH": str(current / f"{server.BEST_MODEL_NAME}.joblib"),
+                        "PM25_MATRICES_PATH": str(current / "matrices.npz"),
+                        "PM25_MANIFEST_PATH": str(current / "model_manifest.json"),
+                    },
+                    clear=True,
+                ),
+            ):
+                writer = threading.Thread(target=_run_writer)
+                writer.start()
+
+                def _release_reader_later() -> None:
+                    reader_entered.wait(timeout=5.0)
+                    # Give writer time to reach _release_switch_lock and verify it stays blocked
+                    writer_done.wait(timeout=0.25)
+                    self.assertFalse(writer_done.is_set(), "Writer should wait for shared reader lock before pruning")
+                    self.assertTrue(rel_a.is_dir(), "Old release must not be pruned while reader is loading")
+                    allow_reader_finish.set()
+
+                gate = threading.Thread(target=_release_reader_later)
+                gate.start()
+                with redirect_stdout(io.StringIO()):
+                    service, resolved_ckpt, resolved_mat = server._load_startup_service()
+                gate.join(timeout=5.0)
+                writer.join(timeout=10.0)
+
+            self.assertEqual(writer_errors, [])
+            self.assertTrue(writer_done.is_set())
+            self.assertEqual(resolved_ckpt.parent, rel_a.resolve())
+            self.assertEqual(resolved_mat.parent, rel_a.resolve())
+            self.assertEqual(service.model_name, server.BEST_MODEL_NAME)
+            self.assertIsNotNone(service.model_manifest)
+            # After reader released LOCK_SH, writer switched current and pruned rel_a
+            self.assertNotEqual(current.resolve(), rel_a.resolve())
+            self.assertFalse(rel_a.exists())
+
 
 class FrontendServiceAndHandlerTests(unittest.TestCase):
     @classmethod
@@ -398,9 +562,28 @@ class FrontendServiceAndHandlerTests(unittest.TestCase):
         self.assertEqual(len(res_all["metrics"]["per_horizon_mae"]), 6)
 
     def test_http_static_allowlist_and_api_endpoints(self):
-        status, body = _invoke_handler(self.handler_cls, "GET", "/api/health")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["status"], "ok")
+        for empty_env in (
+            {"PM25_APP_VERSION": "", "PM25_MODEL_VERSION": ""},
+            {"PM25_APP_VERSION": "   ", "PM25_MODEL_VERSION": " \t "},
+        ):
+            with patch.dict("os.environ", empty_env, clear=False):
+                status, body = _invoke_handler(self.handler_cls, "GET", "/api/health")
+                self.assertEqual(status, 200)
+                health = json.loads(body)
+                self.assertEqual(health["status"], "ok")
+                self.assertEqual(health["app_version"], "dev")
+                self.assertEqual(health["model_version"], "local")
+
+        with patch.dict(
+            "os.environ",
+            {"PM25_APP_VERSION": "sha-abcdef123456", "PM25_MODEL_VERSION": "blend-1234"},
+            clear=False,
+        ):
+            status, body = _invoke_handler(self.handler_cls, "GET", "/api/health")
+            self.assertEqual(status, 200)
+            health = json.loads(body)
+            self.assertEqual(health["app_version"], "sha-abcdef123456")
+            self.assertEqual(health["model_version"], "blend-1234")
 
         status, body = _invoke_handler(self.handler_cls, "HEAD", "/api/health")
         self.assertEqual(status, 200)
@@ -722,6 +905,170 @@ class FrontendServiceAndHandlerTests(unittest.TestCase):
         latest = next(p for p in meta["quick_periods"] if p["id"] == "test_2024_end")
         res = svc.predict_range(latest["start"], latest["end"], horizon=1)
         self.assertEqual(res["count"], 72)
+
+    def test_parse_server_args_env_defaults_and_port_validation(self):
+        with patch.dict("os.environ", {"PM25_HOST": "0.0.0.0", "PORT": "9090"}, clear=False):
+            args = server._parse_server_args([])
+            self.assertEqual(args.host, "0.0.0.0")
+            self.assertEqual(args.port, 9090)
+
+            override = server._parse_server_args(["--host", "127.0.0.1", "--port", "8081"])
+            self.assertEqual(override.host, "127.0.0.1")
+            self.assertEqual(override.port, 8081)
+
+        with patch.dict("os.environ", {"PM25_HOST": "   ", "PORT": "   "}, clear=False):
+            whitespace_defaults = server._parse_server_args([])
+            self.assertEqual(whitespace_defaults.host, "127.0.0.1")
+            self.assertEqual(whitespace_defaults.port, 8000)
+
+        for bad_port in ("not-a-port", "0", "-1", "65536"):
+            with patch.dict("os.environ", {"PORT": bad_port}, clear=False):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    server._parse_server_args([])
+
+        for bad_cli_port in ("0", "70000"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                server._parse_server_args(["--port", bad_cli_port])
+
+    def test_install_sigterm_handler_triggers_graceful_shutdown_once(self):
+        import signal
+        import threading
+
+        shutdown_called = threading.Event()
+        call_count = 0
+
+        class _FakeServer:
+            def shutdown(self) -> None:
+                nonlocal call_count
+                call_count += 1
+                shutdown_called.set()
+
+        registered: dict[int, Any] = {}
+        with patch.object(signal, "signal", side_effect=lambda sig, fn: registered.__setitem__(sig, fn)):
+            server._install_sigterm_handler(_FakeServer())
+
+        self.assertIn(signal.SIGTERM, registered)
+        with redirect_stdout(io.StringIO()), patch.object(
+            threading.Thread, "start", side_effect=AssertionError("Signal handler must not spawn threads")
+        ):
+            registered[signal.SIGTERM](signal.SIGTERM, None)
+            registered[signal.SIGTERM](signal.SIGTERM, None)
+            self.assertTrue(shutdown_called.wait(timeout=2.0))
+        self.assertEqual(call_count, 1)
+
+    def test_optional_manifest_loading_and_metadata_exposure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "model_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "model_name": "blend_catboost_80_analog_20",
+                        "git_sha": "abcdef123456",
+                        "built_at_utc": "2026-12-05T12:00:00+00:00",
+                        "evaluation_gate": {"max_val_mse": 35.0, "passed": True},
+                        "files": {"matrices.npz": "0" * 64},
+                        "extra_ignored": "secret",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(manifest_path)}, clear=False),
+                patch.object(server, "load_cohort", side_effect=lambda _p, split: self.cohorts[split]),
+            ):
+                loaded = server._load_optional_manifest()
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["git_sha"], "abcdef123456")
+                self.assertNotIn("extra_ignored", loaded)
+
+                svc = server.ForecastService(self.ckpt_path, Path(self._tmp.name) / "matrices.npz")
+                meta = svc.metadata()
+                self.assertEqual(meta["model_manifest"]["model_name"], "blend_catboost_80_analog_20")
+
+            for bad_manifest_payload in (
+                {"model_name": "other_model", "git_sha": "111111"},
+                {"git_sha": "111111"},
+            ):
+                mismatched = Path(tmp) / "mismatched_manifest.json"
+                mismatched.write_text(json.dumps(bad_manifest_payload), encoding="utf-8")
+                with (
+                    patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(mismatched)}, clear=False),
+                    patch.object(server, "load_cohort", side_effect=lambda _p, split: self.cohorts[split]),
+                ):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        svc = server.ForecastService(self.ckpt_path, Path(self._tmp.name) / "matrices.npz")
+                    self.assertIsNone(svc.model_manifest)
+                    self.assertNotIn("model_manifest", svc.metadata())
+                    self.assertIn("does not match loaded model", err.getvalue())
+
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not-json", encoding="utf-8")
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(bad_json)}, clear=False):
+                with redirect_stderr(io.StringIO()):
+                    self.assertIsNone(server._load_optional_manifest())
+
+            nan_json = Path(tmp) / "nan.json"
+            nan_json.write_text(
+                '{"model_name": "blend_catboost_80_analog_20", "evaluation_gate": {"max_val_mse": NaN}}',
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(nan_json)}, clear=False):
+                with redirect_stderr(io.StringIO()):
+                    self.assertIsNone(server._load_optional_manifest())
+
+            bad_utf8 = Path(tmp) / "bad_utf8.json"
+            bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(bad_utf8)}, clear=False):
+                with redirect_stderr(io.StringIO()):
+                    self.assertIsNone(server._load_optional_manifest())
+
+            non_dict = Path(tmp) / "list.json"
+            non_dict.write_text("[]", encoding="utf-8")
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(non_dict)}, clear=False):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertIsNone(server._load_optional_manifest())
+                self.assertIn("JSON object", err.getvalue())
+
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": str(Path(tmp) / "missing.json")}, clear=False):
+                with redirect_stderr(io.StringIO()):
+                    self.assertIsNone(server._load_optional_manifest())
+
+            with patch.dict("os.environ", {"PM25_MANIFEST_PATH": "   "}, clear=False):
+                self.assertIsNone(server._load_optional_manifest())
+
+    def test_graceful_server_drains_within_bounded_timeout_when_request_hangs(self):
+        import threading
+        import time
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class _TestServer(server._GracefulThreadingHTTPServer):
+            def finish_request(self, request: Any, client_address: Any) -> None:
+                started.set()
+                release.wait(timeout=10.0)
+
+            def shutdown_request(self, request: Any) -> None:
+                return
+
+        httpd = _TestServer(("127.0.0.1", 0), self.handler_cls, drain_timeout=0.15, bind_and_activate=False)
+        try:
+            httpd.process_request(None, ("127.0.0.1", 12345))
+            self.assertTrue(started.wait(timeout=2.0))
+
+            err = io.StringIO()
+            t0 = time.monotonic()
+            with redirect_stderr(err):
+                httpd.server_close()
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 1.0, f"Expected bounded shutdown drain, took {elapsed:.2f}s")
+            self.assertIn("shutdown drain window", err.getvalue())
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":
