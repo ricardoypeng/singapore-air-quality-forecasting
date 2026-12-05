@@ -158,16 +158,25 @@ def _hold_release_read_locks(raw_paths: list[Path]):
     candidates: dict[str, tuple[Path, bool]] = {}
     for raw_path in raw_paths:
         abs_parent = Path(os.path.abspath(os.fspath(raw_path.parent)))
+        try:
+            parent_is_symlink = abs_parent.is_symlink()
+        except OSError:
+            parent_is_symlink = False
         for lock_dir, allow_create in (
             (abs_parent, False),
-            (abs_parent.parent, abs_parent.is_symlink()),
+            (abs_parent.parent, parent_is_symlink),
             (abs_parent.parent.parent, False),
         ):
             lock_path = lock_dir / RELEASE_LOCK_FILENAME
             key = os.path.abspath(os.fspath(lock_path))
-            if lock_path.is_file():
+            try:
+                is_existing_lock = lock_path.is_file()
+                can_create_lock = allow_create and lock_dir.is_dir() and key not in candidates
+            except OSError:
+                continue
+            if is_existing_lock:
                 candidates[key] = (lock_path, False)
-            elif allow_create and lock_dir.is_dir() and key not in candidates:
+            elif can_create_lock:
                 candidates[key] = (lock_path, True)
 
     with ExitStack() as stack:
