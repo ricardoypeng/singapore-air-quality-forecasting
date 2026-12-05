@@ -10,6 +10,7 @@ Run from the repository root with the project's Python environment:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -17,11 +18,18 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIR = Path(__file__).resolve().parent
@@ -43,6 +51,7 @@ BEST_MODEL_NAME = "blend_catboost_80_analog_20"
 MAX_RANGE_ORIGINS = 720  # Up to 30 days of hourly origins per request
 MAX_BODY_BYTES = 1_048_576  # 1 MiB JSON request body limit
 REQUEST_TIMEOUT_SECONDS = 30.0
+SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 5.0
 STATIC_ALLOWLIST = frozenset({"/index.html", "/styles.css", "/app.js"})
 
 SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
@@ -93,32 +102,125 @@ SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+RELEASE_LOCK_FILENAME = ".release.lock"
+
+
+def _select_raw_path(
+    explicit_arg: Path | None,
+    env_var: str,
+    default_path: Path,
+    missing_default_msg: str,
+) -> tuple[Path, str]:
+    if explicit_arg is not None:
+        return explicit_arg, f"Specified file does not exist: {explicit_arg}"
+    env_val = (os.environ.get(env_var) or "").strip()
+    if env_val:
+        env_path = Path(env_val)
+        return env_path, f"{env_var} points to a missing file: {env_path}"
+    return default_path, missing_default_msg
+
+
+def _resolve_pinned_parent(parent: Path, cache: dict[str, Path]) -> Path:
+    """Resolve a parent directory at most once per logical (unresolved) path."""
+    key = os.path.abspath(os.fspath(parent))
+    resolved = cache.get(key)
+    if resolved is None:
+        resolved = parent.resolve()
+        cache[key] = resolved
+    return resolved
+
+
 def _resolve_single_path(
     explicit_arg: Path | None,
     env_var: str,
     default_path: Path,
     missing_default_msg: str,
+    *,
+    _parent_cache: dict[str, Path] | None = None,
 ) -> Path:
-    if explicit_arg is not None:
-        if not explicit_arg.is_file():
-            raise FileNotFoundError(f"Specified file does not exist: {explicit_arg}")
-        return explicit_arg.resolve()
-    env_val = os.environ.get(env_var)
-    if env_val:
-        env_path = Path(env_val)
-        if not env_path.is_file():
-            raise FileNotFoundError(f"{env_var} points to a missing file: {env_path}")
-        return env_path.resolve()
-    if not default_path.is_file():
-        raise FileNotFoundError(missing_default_msg)
-    return default_path.resolve()
+    raw_path, missing_msg = _select_raw_path(explicit_arg, env_var, default_path, missing_default_msg)
+    if _parent_cache is not None:
+        candidate = _resolve_pinned_parent(raw_path.parent, _parent_cache) / raw_path.name
+    else:
+        candidate = raw_path
+    if not candidate.is_file():
+        raise FileNotFoundError(missing_msg)
+    return candidate.resolve()
 
 
-def _resolve_paths(
+@contextmanager
+def _hold_release_read_locks(raw_paths: list[Path]):
+    """Acquire shared flock(s) on release bundle lock files to prevent mid-startup pruning."""
+    if fcntl is None:
+        yield
+        return
+
+    candidates: dict[str, tuple[Path, bool]] = {}
+    for raw_path in raw_paths:
+        abs_parent = Path(os.path.abspath(os.fspath(raw_path.parent)))
+        for lock_dir, allow_create in (
+            (abs_parent, False),
+            (abs_parent.parent, abs_parent.is_symlink()),
+            (abs_parent.parent.parent, False),
+        ):
+            lock_path = lock_dir / RELEASE_LOCK_FILENAME
+            key = os.path.abspath(os.fspath(lock_path))
+            if lock_path.is_file():
+                candidates[key] = (lock_path, False)
+            elif allow_create and lock_dir.is_dir() and key not in candidates:
+                candidates[key] = (lock_path, True)
+
+    with ExitStack() as stack:
+        for key in sorted(candidates):
+            lock_path, allow_create = candidates[key]
+            try:
+                fh = lock_path.open("a+b" if allow_create else "rb")
+            except OSError:
+                continue
+            stack.enter_context(fh)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            stack.callback(fcntl.flock, fh.fileno(), fcntl.LOCK_UN)
+        yield
+
+
+def _load_optional_manifest(manifest_path: Path | None = None) -> dict[str, Any] | None:
+    """Load optional release manifest metadata from manifest_path or PM25_MANIFEST_PATH if present."""
+    if manifest_path is None:
+        raw_path = (os.environ.get("PM25_MANIFEST_PATH") or "").strip()
+        if not raw_path:
+            return None
+        manifest_path = Path(raw_path)
+    if not manifest_path.is_file():
+        print(f"Warning: PM25_MANIFEST_PATH points to a missing file: {manifest_path}", file=sys.stderr, flush=True)
+        return None
+    def _reject_non_finite(constant: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant: {constant}")
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_non_finite)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"Warning: Failed to parse PM25_MANIFEST_PATH ({manifest_path}): {exc}", file=sys.stderr, flush=True)
+        return None
+    if not isinstance(data, dict):
+        print(
+            f"Warning: PM25_MANIFEST_PATH ({manifest_path}) must contain a JSON object; ignoring.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return {
+        key: data[key]
+        for key in ("schema_version", "model_name", "git_sha", "built_at_utc", "evaluation_gate", "files")
+        if key in data
+    }
+
+
+def _resolve_startup_paths(
     checkpoint_arg: Path | None = None,
     matrix_arg: Path | None = None,
-) -> tuple[Path, Path]:
-    """Locate the best model checkpoint and aligned experiment matrices."""
+) -> tuple[Path, Path, Path | None]:
+    """Locate checkpoint, matrices, and optional manifest while pinning shared parent symlinks."""
+    parent_cache: dict[str, Path] = {}
     checkpoint = _resolve_single_path(
         checkpoint_arg,
         "PM25_CHECKPOINT_PATH",
@@ -127,13 +229,30 @@ def _resolve_paths(
             f"Could not find {BEST_MODEL_NAME}.joblib. "
             "Pass --checkpoint or set PM25_CHECKPOINT_PATH / PM25_EXPERIMENT_DIR."
         ),
+        _parent_cache=parent_cache,
     )
     matrix = _resolve_single_path(
         matrix_arg,
         "PM25_MATRICES_PATH",
         DEFAULT_MATRIX_PATH,
         "Could not find matrices.npz. Pass --matrix or set PM25_MATRICES_PATH / PM25_EXPERIMENT_DIR.",
+        _parent_cache=parent_cache,
     )
+    raw_manifest = (os.environ.get("PM25_MANIFEST_PATH") or "").strip()
+    manifest_path: Path | None = None
+    if raw_manifest:
+        raw_manifest_path = Path(raw_manifest)
+        pinned_manifest = _resolve_pinned_parent(raw_manifest_path.parent, parent_cache) / raw_manifest_path.name
+        manifest_path = pinned_manifest.resolve() if pinned_manifest.is_file() else pinned_manifest
+    return checkpoint, matrix, manifest_path
+
+
+def _resolve_paths(
+    checkpoint_arg: Path | None = None,
+    matrix_arg: Path | None = None,
+) -> tuple[Path, Path]:
+    """Locate the best model checkpoint and aligned experiment matrices."""
+    checkpoint, matrix, _ = _resolve_startup_paths(checkpoint_arg, matrix_arg)
     return checkpoint, matrix
 
 
@@ -223,7 +342,7 @@ def _pm25_band(value: float) -> str:
 class ForecastService:
     """Loads the best model once and serves both historical-range and custom-future forecasts."""
 
-    def __init__(self, checkpoint_path: Path, matrix_path: Path):
+    def __init__(self, checkpoint_path: Path, matrix_path: Path, *, manifest_path: Path | None = None):
         self.checkpoint_path = checkpoint_path
         self.matrix_path = matrix_path
 
@@ -240,6 +359,16 @@ class ForecastService:
         if self.profile in ("compact", "recent_compact") and self.encoder is None:
             raise ValueError(f"Profile {self.profile!r} requires a fitted compact encoder.")
         self.model_name = str(payload.get("name") or checkpoint_path.stem)
+        manifest = _load_optional_manifest(manifest_path)
+        if manifest is not None and manifest.get("model_name") != self.model_name:
+            print(
+                f"Warning: PM25_MANIFEST_PATH model_name ({manifest.get('model_name')!r}) "
+                f"does not match loaded model ({self.model_name!r}); ignoring manifest.",
+                file=sys.stderr,
+                flush=True,
+            )
+            manifest = None
+        self.model_manifest = manifest
         if self.model_name == BEST_MODEL_NAME:
             self.model_description = (
                 "Validation-selected best model: 80% recent-weather CatBoost (500 trees) "
@@ -339,7 +468,7 @@ class ForecastService:
             quick_periods[-1],
         )
 
-        return {
+        meta: dict[str, Any] = {
             "model_name": self.model_name,
             "model_description": self.model_description,
             "input_profile": self.profile,
@@ -362,6 +491,9 @@ class ForecastService:
             "presets": SCENARIO_PRESETS,
             "quick_periods": quick_periods,
         }
+        if self.model_manifest is not None:
+            meta["model_manifest"] = self.model_manifest
+        return meta
 
     def _predict_design(self, base: np.ndarray, recent: np.ndarray) -> np.ndarray:
         if self.profile in ("compact", "recent_compact"):
@@ -718,7 +850,15 @@ def make_handler(service: ForecastService):
                         )
                     return
                 if path == "/api/health":
-                    self._send_json({"status": "ok", "model": service.model_name}, head_only=head_only)
+                    self._send_json(
+                        {
+                            "status": "ok",
+                            "model": service.model_name,
+                            "app_version": (os.environ.get("PM25_APP_VERSION") or "").strip() or "dev",
+                            "model_version": (os.environ.get("PM25_MODEL_VERSION") or "").strip() or "local",
+                        },
+                        head_only=head_only,
+                    )
                     return
                 if path == "/favicon.ico":
                     self.send_response(HTTPStatus.NO_CONTENT)
@@ -784,18 +924,149 @@ def make_handler(service: ForecastService):
     return FrontendHandler
 
 
-def main() -> None:
+def _parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the Singapore PM2.5 forecasting frontend server.")
-    parser.add_argument("--host", default="127.0.0.1", help="Host interface to bind (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="Port to listen on (default: 8000)")
+    parser.add_argument(
+        "--host",
+        default=(os.environ.get("PM25_HOST") or "").strip() or "127.0.0.1",
+        help="Host interface to bind (default: PM25_HOST or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to listen on (default: PORT or 8000)",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None, help="Path to best model .joblib checkpoint")
     parser.add_argument("--matrix", type=Path, default=None, help="Path to matrices.npz")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.port is None:
+        raw_port = (os.environ.get("PORT") or "").strip() or "8000"
+        try:
+            args.port = int(raw_port)
+        except ValueError:
+            parser.error(f"Invalid PORT environment variable: {raw_port!r}")
+    if not 1 <= args.port <= 65535:
+        parser.error(f"Port must be between 1 and 65535, got: {args.port}")
+    return args
 
-    checkpoint_path, matrix_path = _resolve_paths(args.checkpoint, args.matrix)
-    print(f"Loading model: {checkpoint_path}", flush=True)
-    print(f"Loading matrices: {matrix_path}", flush=True)
-    service = ForecastService(checkpoint_path, matrix_path)
+
+class _GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that drains active requests up to a bounded deadline on close."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: Any,
+        bind_and_activate: bool = True,
+        *,
+        drain_timeout: float = SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+    ) -> None:
+        self.drain_timeout = drain_timeout
+        self._active_lock = threading.Lock()
+        self._active_threads: set[threading.Thread] = set()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        t = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            daemon=True,
+        )
+        with self._active_lock:
+            self._active_threads.add(t)
+        try:
+            t.start()
+        except BaseException:
+            with self._active_lock:
+                self._active_threads.discard(t)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        current = threading.current_thread()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active_threads.discard(current)
+
+    def server_close(self) -> None:
+        super().server_close()
+        deadline = time.monotonic() + max(0.0, self.drain_timeout)
+        while True:
+            with self._active_lock:
+                pending = [t for t in self._active_threads if t.is_alive()]
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(
+                    f"Warning: {len(pending)} active request(s) did not finish within "
+                    f"{self.drain_timeout:.1f}s shutdown drain window; exiting.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            pending[0].join(timeout=remaining)
+
+
+def _install_sigterm_handler(server: ThreadingHTTPServer) -> None:
+    """Trigger graceful HTTP server shutdown on SIGTERM (e.g. docker stop).
+
+    Pre-spawns a daemon watcher thread so the signal handler only sets an Event
+    and never acquires Python's thread-creation locks during signal delivery.
+    """
+    shutdown_requested = threading.Event()
+
+    def _watch_shutdown() -> None:
+        shutdown_requested.wait()
+        print("\nReceived SIGTERM; shutting down server.", flush=True)
+        server.shutdown()
+
+    threading.Thread(target=_watch_shutdown, name="sigterm-watcher", daemon=True).start()
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        shutdown_requested.set()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+
+def _load_startup_service(
+    checkpoint_arg: Path | None = None,
+    matrix_arg: Path | None = None,
+) -> tuple[ForecastService, Path, Path]:
+    """Resolve and load startup artifacts from a single pinned release under shared read locks."""
+    ckpt_raw, _ = _select_raw_path(
+        checkpoint_arg,
+        "PM25_CHECKPOINT_PATH",
+        DEFAULT_CHECKPOINTS_DIR / f"{BEST_MODEL_NAME}.joblib",
+        "",
+    )
+    mat_raw, _ = _select_raw_path(
+        matrix_arg,
+        "PM25_MATRICES_PATH",
+        DEFAULT_MATRIX_PATH,
+        "",
+    )
+    raw_paths = [ckpt_raw, mat_raw]
+    raw_manifest = (os.environ.get("PM25_MANIFEST_PATH") or "").strip()
+    if raw_manifest:
+        raw_paths.append(Path(raw_manifest))
+
+    with _hold_release_read_locks(raw_paths):
+        checkpoint_path, matrix_path, manifest_path = _resolve_startup_paths(checkpoint_arg, matrix_arg)
+        print(f"Loading model: {checkpoint_path}", flush=True)
+        print(f"Loading matrices: {matrix_path}", flush=True)
+        service = ForecastService(checkpoint_path, matrix_path, manifest_path=manifest_path)
+    return service, checkpoint_path, matrix_path
+
+
+def main() -> None:
+    args = _parse_server_args()
+
+    service, _checkpoint_path, _matrix_path = _load_startup_service(args.checkpoint, args.matrix)
     print(
         f"Ready! Loaded {service.model_name} "
         f"(Val MSE={service.validation_metrics['mse']:.4f}, "
@@ -804,8 +1075,8 @@ def main() -> None:
         flush=True,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
-    server.daemon_threads = True
+    server = _GracefulThreadingHTTPServer((args.host, args.port), make_handler(service))
+    _install_sigterm_handler(server)
     url = f"http://{args.host}:{args.port}"
     print(f"Frontend server listening on {url}", flush=True)
     try:

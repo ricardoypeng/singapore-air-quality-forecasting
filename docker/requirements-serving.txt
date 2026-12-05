@@ -1,0 +1,10 @@
+# Runtime serving dependencies for the containerized inference server (Python 3.10).
+# Kept pinned in sync with requirements.txt (including matplotlib, which catboost==1.2.10
+# declares as a transitive dependency, so pinning prevents unpinned floating installs).
+numpy==2.2.6
+scikit-learn==1.7.2
+scipy==1.15.3
+joblib==1.6.0
+threadpoolctl==3.7.0
+catboost==1.2.10
+matplotlib==3.10.9

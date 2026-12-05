@@ -1,0 +1,6 @@
+{
+  "model_name": "blend_catboost_80_analog_20",
+  "max_val_mse": 35.0,
+  "seed": 42,
+  "threads": 4
+}
