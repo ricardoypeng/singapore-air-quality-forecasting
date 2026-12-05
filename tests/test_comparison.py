@@ -4,12 +4,13 @@ from contextlib import redirect_stderr
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
 
-from source import build_experiment_matrices, comparison
+from source import build_experiment_matrices, comparison, workflow
 from source.experiment_schema import BASE_COLUMNS, RECENT_COLUMNS
 from source.workflow import discover_configs, main
 
@@ -111,3 +112,37 @@ class ComparisonTests(unittest.TestCase):
         east["model_parameters"]["depth"] = 6
         self.assertNotIn(1, five["budgets"])
         self.assertEqual(five["model_parameters"]["depth"], 4)
+
+    def test_workflow_save_json_cleans_pending_file_on_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.json"
+            with patch.object(Path, "replace", side_effect=OSError("disk full")), \
+                 self.assertRaisesRegex(OSError, "disk full"):
+                workflow.save_json(target, {"a": 1})
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_implementation_hashes_exclude_cli_paths_and_unused_models(self):
+        comp_configs = comparison.comparison_configs(42)
+        comp_hashes = comparison.implementation_hashes(comp_configs)
+        self.assertIn("source/models/base.py", comp_hashes)
+        self.assertIn("source/models/_fixed.py", comp_hashes)
+        self.assertNotIn("source/comparison.py", comp_hashes)
+        self.assertNotIn("source/workflow.py", comp_hashes)
+        self.assertNotIn("source/data.py", comp_hashes)
+        self.assertNotIn("source/notebook_utils.py", comp_hashes)
+
+        blend_only = {k: v for k, v in comp_configs.items() if v["algorithm"] == "blend"}
+        blend_hashes = comparison.implementation_hashes(blend_only)
+        for expected in (
+            "source/models/blended_forecast.py",
+            "source/models/analog_models.py",
+            "source/models/catboost_variants.py",
+            "source/models/catboost_forecast.py",
+        ):
+            self.assertIn(expected, blend_hashes)
+        self.assertNotIn("source/models/histogram_boosting.py", blend_hashes)
+
+        wf_config = next(iter(workflow.discover_configs(42).values()))
+        wf_hashes = workflow.source_identity(wf_config)
+        self.assertNotIn("source/workflow.py", wf_hashes)
+        self.assertNotIn("source/notebook_utils.py", wf_hashes)
